@@ -60,7 +60,6 @@ import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.temporal.ChronoUnit
-import kotlin.math.roundToInt
 
 private fun formatCount(n: Int): String = String.format("%,d", n)
 
@@ -95,12 +94,14 @@ fun StatsScreen(
     val stats = state.stats
     val week = state.week
     val cumulative = state.cumulative
-    val processed = state.processed
     val total = state.total
-    val ratio = if (total > 0) (processed.toFloat() / total).coerceIn(0f, 1f) else 0f
-    val keepPct = if (processed > 0) (stats.kept * 100.0 / processed).roundToInt() else 0
-    val daysLeft = if (state.settings.dailyCount > 0)
-        ((total - processed).toDouble() / state.settings.dailyCount).let { kotlin.math.ceil(it).toInt() } else 0
+    // 已整理 / 保留比例 / 剩余天数统一走 AppUiState 的累计计数器派生值(见 AppUiState 注释):
+    // 照片表的 processedCount/keptCount 带 gone=0 过滤,回收站过期被清的照片会漏掉,
+    // 和下面「累计整理/删除/保留」三张卡对不上。
+    val organized = state.organized
+    val ratio = if (total > 0) (organized.toFloat() / total).coerceIn(0f, 1f) else 0f
+    val keepPct = state.keepPct
+    val daysLeft = state.daysLeft
     val thisMonday = remember { LocalDate.now().with(DayOfWeek.MONDAY) }
     val latestCommit by rememberUpdatedState(onSelectHistoryWeek)
 
@@ -272,7 +273,7 @@ fun StatsScreen(
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text("整理进度", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = dc.ink)
                     Spacer(Modifier.weight(1f))
-                    Text("已整理 $processed / $total 张", fontSize = 13.sp, color = dc.accentText)
+                    Text("已整理 $organized / $total 张", fontSize = 13.sp, color = dc.accentText)
                 }
                 Spacer(Modifier.height(10.dp))
                 Box(
@@ -310,7 +311,7 @@ fun StatsScreen(
                 Modifier.weight(1f),
                 badge = dc.badgeSpace,
                 icon = { Icon(Icons.Default.Delete, null, tint = dc.badgeSpaceIcon, modifier = Modifier.size(22.dp)) },
-                value = formatCapacity(stats.trashBytes),
+                value = formatCapacity(stats.freedBytes),
                 label = "释放空间"
             )
             BigStat(

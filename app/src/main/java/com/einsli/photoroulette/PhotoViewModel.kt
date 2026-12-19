@@ -25,6 +25,8 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.ZoneId
+import kotlin.math.ceil
+import kotlin.math.roundToInt
 
 data class ReviewSession(
     val sessionId: Long,
@@ -58,8 +60,11 @@ data class WeekStats(
 data class HomeStats(
     val kept: Int = 0,
     val streak: Int = 0,
+    // 回收站里「当前还在」的照片大小合计（回收站页头部用）。
     val trashBytes: Long = 0,
     val memory: MemoryInfo? = null,
+    // 累计释放空间：所有整理过且没保留的照片大小之和（含已被系统回收站清掉、gone=1 的行）。
+    val freedBytes: Long = 0,
 )
 
 data class AppUiState(
@@ -73,6 +78,23 @@ data class AppUiState(
     val cumulative: StatsCounters = StatsCounters(),
 ) {
     val remaining: Int get() = session?.remaining ?: 0
+
+    // ── 「整理进度」「保留的照片」统一用累计计数器（cumulative），与下方「累计整理/删除/保留」
+    //    三张卡同源，不再回读照片表：回收站超过 30 天的照片会被系统清掉、对账把行标成 gone=1，
+    //    processedCount/keptCount 都带 gone=0 过滤，于是"整理进度 5326"和"累计整理 8559"会
+    //    越差越远（2026-12-19 真机：差 3273 张全是已过期的回收站照片）。
+    /** 已整理张数 = 累计整理（累计保留 + 累计删除）。 */
+    val organized: Int get() = cumulative.organizedTotal
+
+    /** 保留比例 = 累计保留 / 累计整理。 */
+    val keepPct: Int get() =
+        if (organized > 0) (cumulative.keptTotal * 100.0 / organized).roundToInt() else 0
+
+    /** 预计还需多少天整理完 = 库里尚未整理的照片数 / 每天张数。 */
+    val daysLeft: Int get() =
+        if (settings.dailyCount > 0)
+            ceil((total - organized).coerceAtLeast(0).toDouble() / settings.dailyCount).toInt()
+        else 0
 }
 
 class PhotoViewModel(private val repository: PhotoRepository, private val settingsRepository: SettingsRepository) : ViewModel() {
@@ -118,9 +140,10 @@ class PhotoViewModel(private val repository: PhotoRepository, private val settin
         repository.keptCount,
         repository.processedDays.map { computeStreak(it) },
         repository.trashBytes,
+        repository.freedBytes,
         memoryCandidatesItems.map { buildMemory(it) }
-    ) { kept, streak, bytes, memory ->
-        HomeStats(kept, streak, bytes, memory)
+    ) { kept, streak, bytes, freed, memory ->
+        HomeStats(kept, streak, bytes, memory, freed)
     }
 
     // ── 首页封面预热(PreviewCache):生成时机 = 数据确定的一刻,全部先于首页首帧,
@@ -234,6 +257,7 @@ class PhotoViewModel(private val repository: PhotoRepository, private val settin
             val keptDef = async(Dispatchers.IO) { repository.keptCount.first() }
             val daysDef = async(Dispatchers.IO) { repository.processedDays.first() }
             val bytesDef = async(Dispatchers.IO) { repository.trashBytes.first() }
+            val freedDef = async(Dispatchers.IO) { repository.freedBytes.first() }
             val memoryDef = async(Dispatchers.IO) { buildMemory(memoryCandidatesItems.first()) }
             val weekDef = async(Dispatchers.IO) { weekStatsFlow(LocalDate.now().with(DayOfWeek.MONDAY)).first() }
             val cumulativeDef = async(Dispatchers.IO) { settingsRepository.statsCounters.first() }
@@ -252,6 +276,7 @@ class PhotoViewModel(private val repository: PhotoRepository, private val settin
                         computeStreak(daysDef.await()),
                         bytesDef.await(),
                         memoryDef.await(),
+                        freedDef.await(),
                     ),
                     week = weekDef.await(),
                     cumulative = cumulativeDef.await(),

@@ -141,9 +141,16 @@ interface PhotoDao {
     fun processedDays(): Flow<List<String>>
 
     // Total bytes of photos currently sitting in the app's trash (i.e. space the user has
-    // moved out of the gallery).
+    // moved out of the gallery). 回收站页头部「回收站/总容量」用这个：只算还在回收站里的。
     @Query("SELECT COALESCE(SUM(size), 0) FROM photos WHERE inTrash = 1 AND gone = 0")
     fun trashBytes(): Flow<Long>
+
+    // 累计释放空间：所有「整理过且没保留」的照片大小之和，包含已经被系统回收站 30 天过期
+    // 清掉的文件（那些行被对账标了 gone=1，但 size/processedAt 仍保留）。谓词与每周「释放」
+    // [weekFreedBytesBetween] 完全一致，所以这个值恒等于「历史整理」各周释放之和；
+    // 不加 gone 过滤是有意为之：gone=1 的行正是要补回来的那部分空间。
+    @Query("SELECT COALESCE(SUM(size), 0) FROM photos WHERE processedAt IS NOT NULL AND state != 'KEEP'")
+    fun freedBytes(): Flow<Long>
 
     // Photos that could be "memories" (have a taken date and are not deleted/trashed).
     @Query("SELECT * FROM photos WHERE inTrash = 0 AND gone = 0 AND dateTaken > 0 AND state != 'DELETE' ORDER BY dateTaken DESC")

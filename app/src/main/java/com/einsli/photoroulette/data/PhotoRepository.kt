@@ -18,6 +18,7 @@ class PhotoRepository(private val dao: PhotoDao, private val scanner: MediaScann
     val keptCount: Flow<Int> = dao.keptCount()
     val processedDays: Flow<List<String>> = dao.processedDays()
     val trashBytes: Flow<Long> = dao.trashBytes()
+    val freedBytes: Flow<Long> = dao.freedBytes()
     val memoryCandidates: Flow<List<PhotoEntity>> = dao.memoryCandidates()
 
     fun dayCountsBetween(start: Long, end: Long): Flow<List<PhotoDao.DayCount>> = dao.dayCountsBetween(start, end)

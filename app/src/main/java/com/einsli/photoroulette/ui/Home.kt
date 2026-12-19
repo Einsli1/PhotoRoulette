@@ -30,7 +30,6 @@ import com.einsli.photoroulette.AppUiState
 import com.einsli.photoroulette.BuildConfig
 import com.einsli.photoroulette.R
 import com.einsli.photoroulette.model.PhotoItem
-import kotlin.math.roundToInt
 
 /**
  * The redesigned home screen. Sized to fill the viewport without scrolling:
@@ -198,7 +197,7 @@ private fun TodayTaskCard(state: AppUiState, onStart: () -> Unit, onScan: () -> 
                         Text(
                             if (state.loading) "正在加载照片队列…"
                             else if (state.total == 0) "相册里还没有照片"
-                            else if (inProgress) "已整理 ${state.processed} 张，继续加油"
+                            else if (inProgress) "已整理 ${state.organized} 张，继续加油"
                             else "还没开始整理哦",
                             fontSize = 12.sp,
                             color = dc.slate,
@@ -266,11 +265,11 @@ private fun TodayTaskCard(state: AppUiState, onStart: () -> Unit, onScan: () -> 
 @Composable
 private fun ProgressSection(state: AppUiState) {
     val dc = designColors()
-    val processed = state.processed
+    // 与统计页同源:已整理/剩余天数都来自 AppUiState 的累计计数器派生值(见 AppUiState 注释)。
+    val organized = state.organized
     val total = state.total
-    val ratio = if (total > 0) (processed.toFloat() / total).coerceIn(0f, 1f) else 0f
-    val daysLeft = if (state.settings.dailyCount > 0)
-        ((total - processed).toDouble() / state.settings.dailyCount).let { kotlin.math.ceil(it).toInt() } else 0
+    val ratio = if (total > 0) (organized.toFloat() / total).coerceIn(0f, 1f) else 0f
+    val daysLeft = state.daysLeft
     val fill = if (dc.isDark) {
         Brush.horizontalGradient(listOf(Color(0xFF2B8F8A), Color(0xFF236969)))
     } else {
@@ -287,7 +286,7 @@ private fun ProgressSection(state: AppUiState) {
                 Text("整理进度", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = dc.ink)
                 Spacer(Modifier.weight(1f))
                 Text(
-                    "已整理 $processed / $total 张",
+                    "已整理 $organized / $total 张",
                     fontSize = 12.sp,
                     color = dc.accentText,
                     maxLines = 1
@@ -323,8 +322,7 @@ private fun ProgressSection(state: AppUiState) {
 private fun StatsRow(state: AppUiState) {
     val dc = designColors()
     val stats = state.stats
-    val processed = state.processed
-    val keepPct = if (processed > 0) (stats.kept * 100.0 / processed).roundToInt() else 0
+    val keepPct = state.keepPct
     Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = dc.card),
@@ -345,7 +343,7 @@ private fun StatsRow(state: AppUiState) {
                 modifier = Modifier.weight(1f),
                 badge = dc.badgeSpace,
                 icon = { Icon(Icons.Default.Delete, null, tint = dc.badgeSpaceIcon, modifier = Modifier.size(18.dp)) },
-                value = formatCapacity(stats.trashBytes),
+                value = formatCapacity(stats.freedBytes),
                 label = "释放空间"
             )
             StatItem(
