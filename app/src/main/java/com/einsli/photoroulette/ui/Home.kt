@@ -36,7 +36,13 @@ import com.einsli.photoroulette.model.PhotoItem
  * a weight spacer at the bottom absorbs whatever vertical space is left.
  */
 @Composable
-fun Home(state: AppUiState, onStart: () -> Unit, onScan: () -> Unit, onOpenMemory: () -> Unit) {
+fun Home(
+    state: AppUiState,
+    onStart: () -> Unit,
+    onScan: () -> Unit,
+    onOpenMemory: () -> Unit,
+    previewModifier: Modifier = Modifier,
+) {
     val dc = designColors()
     // Spring pull in both directions (Home doesn't scroll → direct drag gesture).
     SpringPullBox(
@@ -54,7 +60,7 @@ fun Home(state: AppUiState, onStart: () -> Unit, onScan: () -> Unit, onOpenMemor
             Spacer(Modifier.weight(0.02f))
             Header()
             Spacer(Modifier.height(12.dp))
-            TodayTaskCard(state, onStart, onScan)
+            TodayTaskCard(state, onStart, onScan, previewModifier)
             Spacer(Modifier.height(16.dp))
             ProgressSection(state)
             Spacer(Modifier.height(14.dp))
@@ -118,8 +124,10 @@ private fun Header() {
     }
 }
 
+internal val taskPreviewRadius = 14.dp
+
 @Composable
-private fun TodayTaskCard(state: AppUiState, onStart: () -> Unit, onScan: () -> Unit) {
+private fun TodayTaskCard(state: AppUiState, onStart: () -> Unit, onScan: () -> Unit, previewModifier: Modifier) {
     val dc = designColors()
     val session = state.session
     val remaining = state.remaining
@@ -210,7 +218,8 @@ private fun TodayTaskCard(state: AppUiState, onStart: () -> Unit, onScan: () -> 
                         Modifier
                             .weight(1f)
                             .height(86.dp)
-                            .clip(RoundedCornerShape(14.dp))
+                            .then(previewModifier)
+                            .clip(RoundedCornerShape(taskPreviewRadius))
                             .background(dc.white)
                     ) {
                         if (preview != null) {

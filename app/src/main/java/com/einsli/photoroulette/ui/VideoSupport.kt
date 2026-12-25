@@ -5,7 +5,6 @@ import android.net.Uri
 import android.widget.VideoView
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -181,9 +180,7 @@ fun VideoPhoto(
      * 未 prepared 的纯黑 surface 盖掉静态帧闪一下黑）。staticFrame=true 时无需此参数。
      */
     coverWithFrame: Boolean = false,
-    /** 静态帧的 Crop↔Fit morph（同 ZoomablePhoto.cropFitProgress）：0=Crop（飞行起点=
-     *  宫格观感）、1=Fit（静止态）。由 SharedPhotoPreview 的 contentMorph 驱动。 */
-    cropFitProgress: Float = 1f,
+    flightScale: ContentScale = ContentScale.Fit,
     /** 控制条离屏幕底部的悬浮高度（全屏模式下=底部按钮行高+间距；0=贴底）。 */
     bottomInset: Dp = 0.dp,
     /** 0=显示，1=隐藏（与标题/按钮的 chromeProgress 同步）。 */
@@ -204,15 +201,8 @@ fun VideoPhoto(
     // all identical), so the return transition hits the memory-cache entry instead of re-decoding.
     val previewSize = rememberScreenPixelSize()
     val thumbRequest = remember(photo.uri, previewSize) {
-        ImageRequest.Builder(context).data(photo.uri).size(previewSize).videoFrameMillis(1000).build()
+        ImageRequest.Builder(context).data(photo.uri).size(previewSize).scale(coil.size.Scale.FIT).videoFrameMillis(1000).build()
     }
-    // Crop↔Fit 缩放比（方形宫格，仅静态帧生效）：把 Fit 帧额外放大 cropRatio 倍即等于
-    // Crop。aspect 来自解码缓存（宫格缩略图解码时已写入，视频=1s 帧的宽高比），取不到
-    // 则退化为 1（纯 Fit，无 morph）。
-    val aspect = remember(photo.mediaId) { PhotoAspectCache.get(photo.mediaId) }
-    val cropRatio = aspect?.let { cropToFitRatio(it) } ?: 1f
-    val cropFitScale = 1f + (cropRatio - 1f) * (1f - cropFitProgress)
-
     // ── 拖动进度条的实时画面预览 ──────────────────────────────────────────────
     // 以前只有松手时 seekTo 一次，拖动过程中画面不动（只有时间文字在变）。改成拖动中跟着
     // 手指走：
@@ -319,8 +309,7 @@ fun VideoPhoto(
         // （播放器已挂但未 prepared）时盖在播放器上层。旧实现把它们垫在 VideoView 下面——
         // VideoView 未 prepared 的 surface 是纯黑，等于永远看不见，飞行因此是一块黑。
         // prepared 后一起淡出露出真正的视频（180ms 交叉淡化）；staticFrame 时 prepared 恒
-        // 为 false，常显。morph 与 ZoomablePhoto 的 cropFitProgress 同一套机制：0=Crop
-        // （飞行起点与宫格 cell 观感一致）、1=Fit。
+        // 为 false，静态帧按和照片相同的外框进度缩放。
         if (staticFrame || coverWithFrame) {
             if (placeholderRequest != null) {
                 val placeholderAlpha by animateFloatAsState(
@@ -328,14 +317,13 @@ fun VideoPhoto(
                     animationSpec = tween(180),
                     label = "videoPlaceholderAlpha",
                 )
-                Image(
+                PhotoFlightImage(
                     painter = rememberAsyncImagePainter(placeholderRequest),
                     contentDescription = null,
                     modifier = Modifier
                         .fillMaxSize()
-                        .graphicsLayer { scaleX = cropFitScale; scaleY = cropFitScale }
                         .alpha(placeholderAlpha),
-                    contentScale = ContentScale.Fit,
+                    contentScale = flightScale,
                 )
             }
             // Sharper frame shown while the video prepares; fades in once decoded.
@@ -345,14 +333,13 @@ fun VideoPhoto(
                 animationSpec = tween(180),
                 label = "videoThumbAlpha",
             )
-            Image(
+            PhotoFlightImage(
                 painter = rememberAsyncImagePainter(thumbRequest, onSuccess = { thumbReady = true }),
                 contentDescription = photo.displayName,
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer { scaleX = cropFitScale; scaleY = cropFitScale }
                     .alpha(thumbAlpha),
-                contentScale = ContentScale.Fit,
+                contentScale = flightScale,
             )
         }
         // Tap layer: 全屏模式下隐藏/显示 chrome（与图片一致）；整理页预览保持播放/暂停。

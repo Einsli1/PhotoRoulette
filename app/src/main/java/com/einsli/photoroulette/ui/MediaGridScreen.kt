@@ -11,7 +11,8 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.ExperimentalSharedTransitionApi
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.keyframes
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
@@ -54,6 +55,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
@@ -229,6 +232,9 @@ internal fun MediaGridScreen(
     val gridCellPx = with(LocalDensity.current) {
         ((LocalConfiguration.current.screenWidthDp.dp - GridGap * 3).toPx() / 4f).roundToInt()
     }
+    // 用实际全屏尺寸（含系统栏），避免解码尺寸、分屏和预览布局尺寸不同造成跳变。
+    var viewport by remember { mutableStateOf(IntSize.Zero) }
+    val flightScale = remember(gridCellPx, viewport) { GridPhotoScale(gridCellPx, viewport.toSize()) }
     val thumbPx = remember(gridCellPx, thumbDecodeScale) { (gridCellPx * thumbDecodeScale).roundToInt() }
     val gridThumbSize = remember(thumbPx) { CoilSize(thumbPx, thumbPx) }
     // One grid row = cell + 缝隙（1.33dp 密铺细缝）; approximates the scroll offset from the
@@ -251,7 +257,7 @@ internal fun MediaGridScreen(
         LaunchedEffect(previewOpen, previewVisible, isTransitionActive, closing) {
             previewSettled = previewOpen && previewVisible && !isTransitionActive && !closing
         }
-        Box(Modifier.fillMaxSize().background(pageBackground)) {
+        Box(Modifier.fillMaxSize().onSizeChanged { viewport = it }.background(pageBackground)) {
             // ── 页面层：常驻组合（AnimatedVisibility(visible=true) 只提供 shared-element scope，
             //    永不进出组合）── 预览开关不再重组合页面：下滑返回时缩略图/滚动原位保留，
             //    没有「重新组合灰格 + 交叉淡化」的整页闪烁。
@@ -351,6 +357,7 @@ internal fun MediaGridScreen(
                                             SharedGridImage(
                                                 photo, 0.dp, Modifier.fillMaxSize(),
                                                 gridSize = gridThumbSize,
+                                                flightScale = flightScale,
                                                 sharedKey = cellSharedKey,
                                                 // 只有正在飞回的那张 cell 订阅转场状态并渲染全屏 Fit 拷贝。
                                                 fitOnEnter = photo.mediaId == flyingMediaId,
@@ -498,8 +505,17 @@ internal fun MediaGridScreen(
             // 才能连续飞回宫格。
             AnimatedVisibility(
                 visible = previewVisible,
-                enter = fadeIn(tween(PhotoTransitionMillis)),
-                exit = fadeOut(tween(PhotoTransitionMillis)),
+                // 黑色背景先完成明暗变化，预览层仍需保留到共享照片完全落位。
+                enter = fadeIn(keyframes {
+                    durationMillis = PhotoOpenMillis
+                    0f at 0 using LinearOutSlowInEasing
+                    1f at 100
+                }),
+                exit = fadeOut(keyframes {
+                    durationMillis = PhotoCloseMillis
+                    1f at 0 using LinearOutSlowInEasing
+                    0f at 85
+                }),
                 label = "${dummyKeyPrefix}Preview",
             ) {
                 if (previewSession > 0) {
@@ -530,6 +546,7 @@ internal fun MediaGridScreen(
                         initialIndex = previewIndex,
                         swipeDownToClose = true,
                         sourceThumbSize = gridThumbSize,
+                        flightScale = flightScale,
                         fullScreenPhotoArea = true,
                         tapToToggleChrome = true,
                         doubleTapToZoom = true,

@@ -5,7 +5,7 @@ import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.core.view.WindowCompat
 import androidx.compose.animation.*
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -22,16 +22,20 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -43,6 +47,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import android.app.AlarmManager
 import android.content.Intent
@@ -53,6 +58,10 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.findRootCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -138,18 +147,73 @@ private val immersivePages = setOf(Page.Review, Page.RecycleBin, Page.Memory)
 /** 底部 Tab 栏的页面顺序:首页 / 统计 / 设置 —— pager 索引 ↔ page 的映射。 */
 private val tabPages = listOf(Page.Home, Page.Stats, Page.Settings)
 
-/**
- * Where a page "comes from" on the screen, used as the scale transform origin for the
- * page transition. The origin matches the position of the entry button on the source
- * page: Review (2) opens from the middle (今日任务's 继续整理 button), RecycleBin (3)
- * from the upper area (设置's 回收站 row), MemoryViewer (5) from the lower part of the
- * screen (回忆时光机 card). Other pages zoom from the center.
- */
-private fun pageTransformOrigin(page: Page): TransformOrigin = when (page) {
-    Page.Review -> TransformOrigin(0.5f, 0.35f)
-    Page.RecycleBin -> TransformOrigin(0.5f, 0.3f)
-    Page.Memory -> TransformOrigin(0.5f, 0.75f)
-    else -> TransformOrigin(0.5f, 0.5f)
+private val originSaver = Saver<TransformOrigin, List<Float>>(
+    save = { listOf(it.pivotFractionX, it.pivotFractionY) },
+    restore = { TransformOrigin(it[0], it[1]) }
+)
+
+private val previewSaver = Saver<Rect, List<Float>>(
+    save = { listOf(it.left, it.top, it.right, it.bottom) },
+    restore = { Rect(it[0], it[1], it[2], it[3]) }
+)
+
+// 只在点「继续整理」时读取，避免首页随 pager 移动时改变返回目标。
+private fun LayoutCoordinates?.previewInRoot(): Rect {
+    if (this == null || !isAttached) return Rect.Zero
+    val size = findRootCoordinates().size
+    val bounds = boundsInRoot()
+    if (size.width == 0 || size.height == 0 || bounds.isEmpty) return Rect.Zero
+    return Rect(bounds.left / size.width, bounds.top / size.height,
+        bounds.right / size.width, bounds.bottom / size.height)
+}
+
+@Composable
+private fun AnimatedContentScope.reviewZoom(preview: Rect): Modifier {
+    val progress = transition.animateFloat(
+        transitionSpec = { tween(if (targetState == EnterExitState.Visible) 320 else 300) },
+        label = "reviewPreviewZoom"
+    ) { if (it == EnterExitState.Visible) 1f else 0f }
+    return Modifier.fillMaxSize().graphicsLayer {
+        val remaining = 1f - progress.value
+        // 整页等比缩放；多出的区域从中间向两边揭开，避免把横向预览拉成长图。
+        val startScale = maxOf(preview.width, preview.height)
+        val scale = 1f - remaining * (1f - startScale)
+        scaleX = scale
+        scaleY = scale
+        translationX = (preview.center.x - 0.5f) * size.width * remaining
+        translationY = (preview.center.y - 0.5f) * size.height * remaining
+        clip = remaining > 0f
+        if (clip) {
+            val insetX = size.width * (startScale - preview.width) * remaining / (2f * scale)
+            val insetY = size.height * (startScale - preview.height) * remaining / (2f * scale)
+            val radius = taskPreviewRadius.toPx() * remaining / scale
+            shape = GenericShape { size, _ ->
+                addRoundRect(RoundRect(insetX, insetY, size.width - insetX, size.height - insetY, radius, radius))
+            }
+        }
+    }
+}
+
+private fun AnimatedContentTransitionScope<Page?>.immersiveTransition(
+    origin: TransformOrigin,
+    hasPreview: Boolean,
+): ContentTransform {
+    val enter = when {
+        targetState == null -> EnterTransition.None
+        targetState == Page.RecycleBin -> slideInHorizontally(tween(320)) { it }
+        targetState == Page.Review && hasPreview -> fadeIn(tween(140))
+        else -> scaleIn(tween(320), initialScale = 0.05f, transformOrigin = origin) +
+            fadeIn(tween(180))
+    }
+    val exit = when {
+        targetState != null -> ExitTransition.None
+        initialState == Page.RecycleBin -> slideOutHorizontally(tween(280)) { it }
+        initialState == Page.Review && hasPreview -> fadeOut(tween(140, delayMillis = 160))
+        else -> scaleOut(tween(300), targetScale = 0.05f, transformOrigin = origin) +
+            fadeOut(tween(220, delayMillis = 60))
+    }
+    // 空内容与全屏内容之间只做上述变换，避免默认 SizeTransform 从左上角裁切页面。
+    return (enter togetherWith exit) using null
 }
 
 @Composable fun PhotoRouletteApp(viewModel: PhotoViewModel, onAction: (Long, PhotoState, Int, Long) -> Boolean, onCommitDeletes: () -> Unit, onRestoreFromTrash: (List<Long>) -> Unit, onMemoryDelete: (List<Long>) -> Unit, openReviewRequest: Int = 0) {
@@ -157,6 +221,11 @@ private fun pageTransformOrigin(page: Page): TransformOrigin = when (page) {
     // Collected at the app level so the value is already loaded when the RecycleBin opens.
     val trashItems by viewModel.trashItems.collectAsStateWithLifecycle(emptyList())
     var page by rememberSaveable { mutableStateOf(if (openReviewRequest > 0) Page.Review else Page.Home) }
+    // 触点只在本次手势中有效。进入页面时锁定锚点，返回键和页内操作不会改变它。
+    var pressOrigin by remember { mutableStateOf(TransformOrigin.Center) }
+    var zoomOrigin by rememberSaveable(stateSaver = originSaver) { mutableStateOf(TransformOrigin.Center) }
+    var taskPreview by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var reviewBounds by rememberSaveable(stateSaver = previewSaver) { mutableStateOf(Rect.Zero) }
     // ── 底部 Tab 左右滑动切换(微信式)。page 是唯一状态源,pager 只有两条方向相反的
     //    写入通路,不形成回环、不叠加第二套动画:
     //    1) 滑动:pager.currentPage 越过中线那一帧 → page = 目标 Tab(底部栏选中态随动);
@@ -221,6 +290,10 @@ private fun pageTransformOrigin(page: Page): TransformOrigin = when (page) {
         if (openReviewRequest == 0) return@LaunchedEffect
         val inProgress = state.session != null && state.remaining > 0
         if (!inProgress) viewModel.startSession() else viewModel.reconcileQuietly()
+        if (page != Page.Review) {
+            zoomOrigin = TransformOrigin.Center
+            reviewBounds = Rect.Zero
+        }
         page = Page.Review
     }
     // Hoisted so the Settings scroll position survives navigating away and back.
@@ -250,6 +323,11 @@ private fun pageTransformOrigin(page: Page): TransformOrigin = when (page) {
         // (the ScrollState alone drifts because it gets clamped before layout on re-entry).
         if (page == Page.Settings) savedSettingsScroll = settingsScroll.value
         if (page != newPage) {
+            if (newPage == Page.Review || newPage == Page.Memory) zoomOrigin = pressOrigin
+            if (newPage == Page.Review) {
+                reviewBounds = if (state.session?.current != null && state.remaining > 0)
+                    taskPreview.previewInRoot() else Rect.Zero
+            }
             page = newPage
         }
         // 无条件投递(不管 page 是否已等于 newPage):page 可能早就被 snapshotFlow 的
@@ -313,6 +391,24 @@ private fun pageTransformOrigin(page: Page): TransformOrigin = when (page) {
                     state = pagerState,
                     modifier = Modifier
                         .fillMaxSize()
+                        // padding 之前与沉浸页同尺寸。只观察，不消费点击或干扰横滑。
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                pressOrigin = TransformOrigin(
+                                    (down.position.x / size.width).coerceIn(0f, 1f),
+                                    (down.position.y / size.height).coerceIn(0f, 1f)
+                                )
+                                try {
+                                    // 子组件的 clickable 在 Main 阶段调用 navigate。
+                                    do {
+                                        val event = awaitPointerEvent(PointerEventPass.Final)
+                                    } while (event.changes.any { it.pressed })
+                                } finally {
+                                    pressOrigin = TransformOrigin.Center
+                                }
+                            }
+                        }
                         .padding(padding),
                     // 三页全部常驻组合:滑走再滑回时各页滚动/展开状态零丢失,
                     // 邻页也无需在滑动中首次组合(避免掉帧)。
@@ -320,6 +416,7 @@ private fun pageTransformOrigin(page: Page): TransformOrigin = when (page) {
                 ) { pagerIndex ->
                     PageContent(
                         page = tabPages[pagerIndex],
+                        previewModifier = Modifier.onGloballyPositioned { taskPreview = it },
                         state = state,
                         viewModel = viewModel,
                         settingsScroll = settingsScroll,
@@ -333,58 +430,32 @@ private fun pageTransformOrigin(page: Page): TransformOrigin = when (page) {
                         onScan = { showPicker = true }
                     )
                 }
-                // ── 沉浸页层(整理 2 / 回收站 3 / 回忆 5):保留原有「从入口卡片放大/缩回」
-                //    转场。pager 恒在下方,天然就是旧转场里 ExitTransition.None /
-                //    EnterTransition.None 的「当前页原样垫底」语义;沉浸页总是从当前 Tab 打开,
-                //    返回时露出的就是它,无需额外同步。照片预览 shared element、回收站下滑
-                //    返回都在各页面内部作用域,不受 pager 影响。
+                // Tab 层留在原位，沉浸页在上方独立转场。
                 AnimatedContent(
                     targetState = page.takeIf { it in immersivePages },
-                    transitionSpec = {
-                        val target = targetState
-                        val initial = initialState
-                        if (target != null) {
-                            // 进入沉浸页:Tab 页原样垫底,沉浸页从入口卡片放大盖上。
-                            val ct = (scaleIn(
-                                initialScale = 0.55f,
-                                transformOrigin = pageTransformOrigin(target),
-                                animationSpec = tween(320, easing = FastOutSlowInEasing)
-                            ) + fadeIn(tween(260)))
-                                .togetherWith(ExitTransition.None)
-                            ct.targetContentZIndex = 1f
-                            ct
-                        } else {
-                            // 返回 Tab:目标 Tab 页已完全可见,沉浸页缩回入口卡片。
-                            val origin = initial?.let { pageTransformOrigin(it) }
-                                ?: TransformOrigin(0.5f, 0.5f)
-                            val ct = EnterTransition.None.togetherWith(
-                                scaleOut(
-                                    targetScale = 0.55f,
-                                    transformOrigin = origin,
-                                    animationSpec = tween(300)
-                                ) + fadeOut(tween(240))
-                            )
-                            ct.targetContentZIndex = 0f
-                            ct
-                        }
-                    },
+                    modifier = Modifier.fillMaxSize(),
+                    transitionSpec = { immersiveTransition(zoomOrigin, !reviewBounds.isEmpty) },
                     label = "immersivePage"
                 ) { immersivePage ->
                     if (immersivePage != null) {
-                        PageContent(
-                            page = immersivePage,
-                            state = state,
-                            viewModel = viewModel,
-                            settingsScroll = settingsScroll,
-                            savedSettingsScroll = savedSettingsScroll,
-                            trashItems = trashItems,
-                            onAction = onAction,
-                            onCommitDeletes = onCommitDeletes,
-                            onRestoreFromTrash = onRestoreFromTrash,
-                            onMemoryDelete = onMemoryDelete,
-                            onNavigate = ::navigate,
-                            onScan = { showPicker = true }
-                        )
+                        val zoom = if (immersivePage == Page.Review && !reviewBounds.isEmpty)
+                            reviewZoom(reviewBounds) else Modifier
+                        Box(zoom) {
+                            PageContent(
+                                page = immersivePage,
+                                state = state,
+                                viewModel = viewModel,
+                                settingsScroll = settingsScroll,
+                                savedSettingsScroll = savedSettingsScroll,
+                                trashItems = trashItems,
+                                onAction = onAction,
+                                onCommitDeletes = onCommitDeletes,
+                                onRestoreFromTrash = onRestoreFromTrash,
+                                onMemoryDelete = onMemoryDelete,
+                                onNavigate = ::navigate,
+                                onScan = { showPicker = true }
+                            )
+                        }
                     }
                 }
             }
@@ -409,11 +480,12 @@ private fun PageContent(
     onCommitDeletes: () -> Unit,
     onRestoreFromTrash: (List<Long>) -> Unit,
     onMemoryDelete: (List<Long>) -> Unit,
+    previewModifier: Modifier = Modifier,
     onNavigate: (Page) -> Unit,
     onScan: () -> Unit,
 ) {
     when (page) {
-        Page.Home -> Home(state, onStart = {
+        Page.Home -> Home(state, previewModifier = previewModifier, onStart = {
             // A session already in progress must stay untouched: reload() nulls it first and
             // rebuilds asynchronously, which makes the 今日任务 card flicker (加载中 / 暂无图片 /
             // 总数量) while the Review page zooms in. Only rebuild when there is nothing to

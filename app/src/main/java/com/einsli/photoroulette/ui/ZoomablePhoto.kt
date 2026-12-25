@@ -4,7 +4,6 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
@@ -30,7 +29,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
-import coil.compose.AsyncImage
 import coil.compose.rememberAsyncImagePainter
 import coil.request.ImageRequest
 import com.einsli.photoroulette.model.PhotoItem
@@ -64,9 +62,7 @@ fun ZoomablePhoto(
     placeholderRequest: ImageRequest? = null,
     onTap: () -> Unit = {},
     doubleTapZoom: Boolean = false,
-    /** 1 = 纯 Fit(静止态);0 = 纯 Crop(打开飞行的起点)。打开时 0→1 连续缩放,把 Fit 图从
-     *  Crop 缩回 Fit(消除首帧 Crop→Fit 突变)。由 SharedPhotoPreview 的 contentMorph 驱动。 */
-    cropFitProgress: Float = 1f,
+    flightScale: ContentScale = ContentScale.Fit,
 ) {
     var scale by remember(photo.mediaId) { mutableFloatStateOf(1f) }
     var offsetX by remember(photo.mediaId) { mutableFloatStateOf(0f) }
@@ -121,14 +117,8 @@ fun ZoomablePhoto(
     val context = LocalContext.current
     val previewSize = rememberScreenPixelSize()
     val request = remember(photo.uri, previewSize) {
-        ImageRequest.Builder(context).data(photo.uri).size(previewSize).build()
+        ImageRequest.Builder(context).data(photo.uri).size(previewSize).scale(coil.size.Scale.FIT).build()
     }
-    // Crop↔Fit 缩放比(方形宫格):把 Fit 图额外放大 cropRatio 倍即等于 Crop。aspect 来自
-    // 解码缓存(宫格缩略图解码时已写入),取不到则退化为 1(纯 Fit,无 morph)。
-    val aspect = remember(photo.mediaId) { PhotoAspectCache.get(photo.mediaId) }
-    val cropRatio = aspect?.let { cropToFitRatio(it) } ?: 1f
-    val cropFitScale = 1f + (cropRatio - 1f) * (1f - cropFitProgress)
-
     // Close flow: animate back to the base (1x, centered) state before the shared element
     // takes over, so the return transition never starts from a user transform.
     LaunchedEffect(resetTick) {
@@ -157,36 +147,21 @@ fun ZoomablePhoto(
         // first open it is already loaded, so the preview never shows a blank gap while the
         // full-res decode runs. Follows the same zoom/pan transform as the main image.
         if (placeholderRequest != null) {
-            var placeholderReady by remember(photo.mediaId, placeholderRequest) { mutableStateOf(false) }
             val placeholderPainter = rememberAsyncImagePainter(
                 placeholderRequest,
-                onSuccess = {
-                    placeholderReady = true
-                    // 备份写入宽高比:极端情况下宫格侧尚未解码就打开了预览,这里补上,让后续
-                    // 关闭/再次打开也能拿到正确缩放比。
-                    val d = it.result.drawable
-                    if (d.intrinsicWidth > 0 && d.intrinsicHeight > 0) {
-                        PhotoAspectCache.put(photo.mediaId, d.intrinsicWidth.toFloat() / d.intrinsicHeight.toFloat())
-                    }
-                },
                 contentScale = ContentScale.Fit,
             )
-            val placeholderAlpha by animateFloatAsState(
-                targetValue = if (placeholderReady) 1f else 0f,
-                animationSpec = tween(180),
-                label = "placeholderAlpha",
-            )
-            Image(
+            // 已经在宫格显示的缩略图立即接上首帧，只让随后解码的大图淡入。
+            PhotoFlightImage(
                 painter = placeholderPainter,
                 contentDescription = null,
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        scaleX = scale * cropFitScale; scaleY = scale * cropFitScale
+                        scaleX = scale; scaleY = scale
                         translationX = offsetX; translationY = offsetY
-                    }
-                    .alpha(placeholderAlpha),
-                contentScale = ContentScale.Fit,
+                    },
+                contentScale = flightScale,
             )
         }
         // Full-screen copy: fades in over the placeholder once decoded (instant on cache hits,
@@ -197,14 +172,13 @@ fun ZoomablePhoto(
             animationSpec = tween(180),
             label = "fullAlpha",
         )
-        AsyncImage(
-            model = request,
+        PhotoFlightImage(
+            painter = rememberAsyncImagePainter(request, onSuccess = { fullReady = true }),
             contentDescription = photo.displayName,
-            onSuccess = { fullReady = true },
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    scaleX = scale * cropFitScale; scaleY = scale * cropFitScale
+                    scaleX = scale; scaleY = scale
                     translationX = offsetX; translationY = offsetY
                 }
                 .alpha(fullAlpha)
@@ -284,7 +258,7 @@ fun ZoomablePhoto(
                         }
                     }
                 },
-            contentScale = ContentScale.Fit,
+            contentScale = flightScale,
         )
     }
 }
