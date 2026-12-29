@@ -12,6 +12,16 @@ interface PhotoDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertAll(items: List<PhotoEntity>)
 
+    // 专项清理可能包含每日范围以外的媒体。仅在系统确认后补入记录并标记回收站。
+    @Transaction
+    suspend fun recordCleanup(photos: List<PhotoEntity>, at: Long) {
+        insertAll(photos)
+        confirmDeletedAt(photos.map { it.mediaId }, at)
+    }
+
+    @Query("SELECT mediaId FROM photos WHERE inTrash = 1 OR gone = 1 OR state IN ('DELETE', 'DELETE_PENDING')")
+    suspend fun excludedFromCleanup(): List<Long>
+
     // Distinct album paths of the never-processed pool — the caller keeps only albums that pass
     // the SAME prefix rule MediaScanner.scan uses, then deletes the rest via [deleteOutOfScope].
     @Query("SELECT DISTINCT album FROM photos WHERE inTrash = 0 AND state IN ('UNSEEN', 'SKIP') AND album != ''")
@@ -58,14 +68,19 @@ interface PhotoDao {
     }
 
     // ── candidate selection: strategy (random / oldest / largest) × date range ──
-    @Query("SELECT * FROM photos WHERE state IN ('UNSEEN', 'SKIP') AND inTrash = 0 AND (:minDate IS NULL OR dateTaken >= :minDate) AND (:maxDate IS NULL OR dateTaken < :maxDate) ORDER BY RANDOM() LIMIT :limit")
-    suspend fun randomCandidates(limit: Int, minDate: Long?, maxDate: Long?): List<PhotoEntity>
+    @Query("""SELECT mediaId FROM photos WHERE inTrash = 0 AND gone = 0
+        AND (state = 'UNSEEN' OR (state = 'SKIP' AND (lastShownDay IS NULL OR lastShownDay <= :today)))
+        AND (:minDate IS NULL OR dateTaken >= :minDate) AND (:maxDate IS NULL OR dateTaken < :maxDate)
+        ORDER BY CASE :strategy WHEN 'oldest' THEN dateTaken WHEN 'largest' THEN -size ELSE RANDOM() END""")
+    suspend fun candidateIds(strategy: String, minDate: Long?, maxDate: Long?, today: String): List<Long>
 
-    @Query("SELECT * FROM photos WHERE state IN ('UNSEEN', 'SKIP') AND inTrash = 0 AND (:minDate IS NULL OR dateTaken >= :minDate) AND (:maxDate IS NULL OR dateTaken < :maxDate) ORDER BY dateTaken ASC LIMIT :limit")
-    suspend fun oldestCandidates(limit: Int, minDate: Long?, maxDate: Long?): List<PhotoEntity>
+    data class MonthSummary(val month: String, val days: Int, val total: Int, val kept: Int)
 
-    @Query("SELECT * FROM photos WHERE state IN ('UNSEEN', 'SKIP') AND inTrash = 0 AND (:minDate IS NULL OR dateTaken >= :minDate) AND (:maxDate IS NULL OR dateTaken < :maxDate) ORDER BY size DESC LIMIT :limit")
-    suspend fun largestCandidates(limit: Int, minDate: Long?, maxDate: Long?): List<PhotoEntity>
+    @Query("""SELECT strftime('%Y-%m', processedAt/1000, 'unixepoch', 'localtime') AS month,
+        COUNT(DISTINCT date(processedAt/1000, 'unixepoch', 'localtime')) AS days,
+        COUNT(*) AS total, SUM(CASE WHEN state = 'KEEP' THEN 1 ELSE 0 END) AS kept
+        FROM photos WHERE processedAt IS NOT NULL GROUP BY month ORDER BY month""")
+    suspend fun history(): List<MonthSummary>
 
     // 「活着的行」:未 gone 且不在回收站。inTrash = 0 是必须的——回忆时光机的删除会把照片
     // 直接标成 inTrash=1,若仍被会话队列取回,整理页会对着一张已经进回收站的照片再删一次
@@ -75,6 +90,9 @@ interface PhotoDao {
 
     @Query("UPDATE photos SET lastShownDay = :day WHERE mediaId IN (:ids)")
     suspend fun markShown(ids: List<Long>, day: String)
+
+    @Query("UPDATE photos SET state = 'SKIP', processedAt = NULL, lastShownDay = :day WHERE mediaId = :id")
+    suspend fun postpone(id: Long, day: String)
 
     @Query("UPDATE photos SET state = :state, processedAt = :processedAt WHERE mediaId = :id")
     suspend fun updateState(id: Long, state: PhotoState, processedAt: Long?)
@@ -116,8 +134,8 @@ interface PhotoDao {
     @Query("UPDATE photos SET state = 'UNSEEN', processedAt = NULL WHERE mediaId IN (:ids)")
     suspend fun revertPendingDeletes(ids: List<Long>)
 
-    @Query("DELETE FROM photos WHERE mediaId IN (:ids)")
-    suspend fun deleteByIds(ids: List<Long>)
+    @Query("UPDATE photos SET gone = 1 WHERE inTrash = 1 AND mediaId IN (:ids)")
+    suspend fun recordPurged(ids: List<Long>)
 
     // gone=0 on every "presence" count below: reconciled-away rows (deleted outside the app)
     // must stop inflating the totals, while the row itself keeps feeding history stats.
@@ -145,12 +163,19 @@ interface PhotoDao {
     @Query("SELECT COALESCE(SUM(size), 0) FROM photos WHERE inTrash = 1 AND gone = 0")
     fun trashBytes(): Flow<Long>
 
-    // 累计释放空间：所有「整理过且没保留」的照片大小之和，包含已经被系统回收站 30 天过期
-    // 清掉的文件（那些行被对账标了 gone=1，但 size/processedAt 仍保留）。谓词与每周「释放」
-    // [weekFreedBytesBetween] 完全一致，所以这个值恒等于「历史整理」各周释放之和；
-    // 不加 gone 过滤是有意为之：gone=1 的行正是要补回来的那部分空间。
-    @Query("SELECT COALESCE(SUM(size), 0) FROM photos WHERE processedAt IS NOT NULL AND state != 'KEEP'")
+    // 仅统计确认已经清除的文件。仍在回收站的文件仍占用空间。
+    @Query("SELECT COALESCE(SUM(size), 0) FROM photos WHERE gone = 1 AND state = 'DELETE'")
     fun freedBytes(): Flow<Long>
+
+    @Query("SELECT COUNT(*) FROM photos WHERE processedAt >= :start AND processedAt < :end")
+    suspend fun widgetProgress(start: Long, end: Long): Int
+
+    @Query("""SELECT * FROM photos WHERE inTrash = 0 AND gone = 0 AND mimeType LIKE 'image/%'
+        AND state IN ('UNSEEN','KEEP','SKIP','FAVORITE') AND dateTaken > 0 AND dateTaken < :before
+        AND (:allAlbums OR album COLLATE NOCASE IN (:albums))
+        AND (:screenshots OR album NOT LIKE '%screenshot%')
+        ORDER BY RANDOM() LIMIT 4""")
+    suspend fun widgetMemories(before: Long, allAlbums: Boolean, albums: List<String>, screenshots: Boolean): List<PhotoEntity>
 
     // Photos that could be "memories" (have a taken date and are not deleted/trashed).
     @Query("SELECT * FROM photos WHERE inTrash = 0 AND gone = 0 AND dateTaken > 0 AND state != 'DELETE' ORDER BY dateTaken DESC")
@@ -212,7 +237,7 @@ interface PhotoDao {
     fun weekKeptBetween(start: Long, end: Long): Flow<Int>
 
     // Photos processed in the window that were not kept went to the trash — those bytes are "freed".
-    @Query("SELECT COALESCE(SUM(size), 0) FROM photos WHERE processedAt >= :start AND processedAt < :end AND processedAt IS NOT NULL AND state != 'KEEP'")
+    @Query("SELECT COALESCE(SUM(size), 0) FROM photos WHERE processedAt >= :start AND processedAt < :end AND gone = 1 AND state = 'DELETE'")
     fun weekFreedBytesBetween(start: Long, end: Long): Flow<Long>
 
     // Oldest processed timestamp — the history picker's year wheel starts here.

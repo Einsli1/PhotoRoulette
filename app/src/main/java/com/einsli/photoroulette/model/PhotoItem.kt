@@ -13,7 +13,7 @@ import com.einsli.photoroulette.data.PhotoState
  * - [dateTaken]:预览头部日期、整理页时间戳;
  * - [duration]:视频角标与播放器时长初值;
  * - [state]:撤销栈需要「动作前」的状态(ViewModel 用),UI 不渲染它。
- * 刻意不暴露 album/size/lastShownDay/processedAt/inTrash/gone——UI 从未用过,
+ * 专项清理使用 album/size 分类、汇总。刻意不暴露 lastShownDay/processedAt/inTrash/gone——UI 从未用过,
  * 一旦需要再按需加字段,而不是把整张表漏上去。
  */
 data class PhotoItem(
@@ -24,7 +24,9 @@ data class PhotoItem(
     val mimeType: String,
     val duration: Long = 0,
     val state: PhotoState = PhotoState.UNSEEN,
-)
+    val album: String = "",
+    val size: Long = 0,
+) : java.io.Serializable
 
 /** Repository → ViewModel 边界映射:DB 加列时只需在这里补一行。 */
 fun PhotoEntity.toItem(): PhotoItem = PhotoItem(
@@ -35,6 +37,8 @@ fun PhotoEntity.toItem(): PhotoItem = PhotoItem(
     mimeType = mimeType,
     duration = duration,
     state = state,
+    album = album,
+    size = size,
 )
 
 /** [toItem] 的批量版。 */

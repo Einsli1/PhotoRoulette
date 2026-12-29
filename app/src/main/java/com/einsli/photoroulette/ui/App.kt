@@ -65,7 +65,6 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -138,11 +137,11 @@ import com.einsli.photoroulette.model.PhotoItem
  * 3=RecycleBin 4=Stats 5=Memory(评审文档与旧日志里的编号)。enum 是 Serializable,
  * rememberSaveable 原生支持,持久化语义与旧 int 等价。
  */
-internal enum class Page { Home, Settings, Review, RecycleBin, Stats, Memory }
+internal enum class Page { Home, Settings, Review, RecycleBin, Stats, Memory, Similar, Cleanup, Explore }
 
 /** Pages that hide the bottom navigation bar (immersive): Review, RecycleBin and
  *  MemoryViewer are standalone pages entered via a dedicated button. */
-private val immersivePages = setOf(Page.Review, Page.RecycleBin, Page.Memory)
+private val immersivePages = setOf(Page.Review, Page.RecycleBin, Page.Memory, Page.Similar, Page.Cleanup, Page.Explore)
 
 /** 底部 Tab 栏的页面顺序:首页 / 统计 / 设置 —— pager 索引 ↔ page 的映射。 */
 private val tabPages = listOf(Page.Home, Page.Stats, Page.Settings)
@@ -216,7 +215,7 @@ private fun AnimatedContentTransitionScope<Page?>.immersiveTransition(
     return (enter togetherWith exit) using null
 }
 
-@Composable fun PhotoRouletteApp(viewModel: PhotoViewModel, onAction: (Long, PhotoState, Int, Long) -> Boolean, onCommitDeletes: () -> Unit, onRestoreFromTrash: (List<Long>) -> Unit, onMemoryDelete: (List<Long>) -> Unit, openReviewRequest: Int = 0) {
+@Composable fun PhotoRouletteApp(viewModel: PhotoViewModel, onAction: (Long, PhotoState, Int, Long) -> Boolean, onCommitDeletes: (List<Long>) -> Unit, onRestoreFromTrash: (List<Long>) -> Unit, onMemoryDelete: (List<Long>) -> Unit, openReviewRequest: Int = 0, openExploreRequest: Int = 0) {
     val state by viewModel.ui.collectAsStateWithLifecycle()
     // Collected at the app level so the value is already loaded when the RecycleBin opens.
     val trashItems by viewModel.trashItems.collectAsStateWithLifecycle(emptyList())
@@ -296,6 +295,12 @@ private fun AnimatedContentTransitionScope<Page?>.immersiveTransition(
         }
         page = Page.Review
     }
+    LaunchedEffect(openExploreRequest) {
+        if (openExploreRequest > 0) page = Page.Explore
+    }
+    LaunchedEffect(page) {
+        if (page == Page.Similar) viewModel.startSimilarScan() else viewModel.clearSimilarScan()
+    }
     // Hoisted so the Settings scroll position survives navigating away and back.
     val settingsScroll = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) }
     // Manual snapshot of the Settings scroll value: AnimatedContent re-composes the page, and
@@ -309,7 +314,7 @@ private fun AnimatedContentTransitionScope<Page?>.immersiveTransition(
     // Keep the system-bar icon color in sync with the *app's* resolved theme (not just the
     // system's), so the status/navigation bars never show dark icons on a dark page (or the
     // reverse) and blend seamlessly with the page background.
-    val activity = LocalContext.current as? android.app.Activity
+    val activity = androidx.activity.compose.LocalActivity.current
     if (activity != null) {
         SideEffect {
             val window = activity.window
@@ -323,7 +328,7 @@ private fun AnimatedContentTransitionScope<Page?>.immersiveTransition(
         // (the ScrollState alone drifts because it gets clamped before layout on re-entry).
         if (page == Page.Settings) savedSettingsScroll = settingsScroll.value
         if (page != newPage) {
-            if (newPage == Page.Review || newPage == Page.Memory) zoomOrigin = pressOrigin
+            if (newPage == Page.Review || newPage == Page.Memory || newPage == Page.Similar || newPage == Page.Cleanup) zoomOrigin = pressOrigin
             if (newPage == Page.Review) {
                 reviewBounds = if (state.session?.current != null && state.remaining > 0)
                     taskPreview.previewInRoot() else Rect.Zero
@@ -477,7 +482,7 @@ private fun PageContent(
     savedSettingsScroll: Int,
     trashItems: List<PhotoItem>,
     onAction: (Long, PhotoState, Int, Long) -> Boolean,
-    onCommitDeletes: () -> Unit,
+    onCommitDeletes: (List<Long>) -> Unit,
     onRestoreFromTrash: (List<Long>) -> Unit,
     onMemoryDelete: (List<Long>) -> Unit,
     previewModifier: Modifier = Modifier,
@@ -495,7 +500,12 @@ private fun PageContent(
             val inProgress = state.session != null && state.remaining > 0
             if (!inProgress) viewModel.startSession() else viewModel.reconcileQuietly()
             onNavigate(Page.Review)
-        }, onScan = onScan, onOpenMemory = { onNavigate(Page.Memory) })
+        }, onScan = onScan, onOpenMemory = { onNavigate(Page.Memory) },
+            onSimilar = { onNavigate(Page.Similar) }, onCleanup = { onNavigate(Page.Cleanup) },
+            onExplore = { onNavigate(Page.Explore) })
+        Page.Explore -> Explore(state, viewModel) { onNavigate(Page.Home) }
+        Page.Cleanup -> CleanupScreen(viewModel) { onNavigate(Page.Home) }
+        Page.Similar -> SimilarPhotos(viewModel) { onNavigate(Page.Home) }
         Page.Settings -> Settings(state.settings, viewModel, scrollState = settingsScroll, savedScroll = savedSettingsScroll, openTrash = { onNavigate(Page.RecycleBin) })
         Page.RecycleBin -> RecycleBin(trashItems, state.stats.trashBytes, viewModel, onRestore = onRestoreFromTrash, onBack = { onNavigate(Page.Settings) })
         Page.Stats -> {
@@ -519,8 +529,8 @@ private fun PageContent(
             onDelete = onMemoryDelete,
         )
         Page.Review -> {
-            val session by viewModel.sessionFlow.collectAsStateWithLifecycle(initialValue = viewModel.sessionFlow.value)
-            Review(session, onAction, onUndo = viewModel::undo, onDone = { onCommitDeletes() }, onBack = { onNavigate(Page.Home) })
+            val session by viewModel.sessionFlow.collectAsStateWithLifecycle()
+            Review(session, onAction, onUndo = viewModel::undo, pendingItems = viewModel::pendingDeletes, onDone = onCommitDeletes, onBack = { onNavigate(Page.Home) })
         }
     }
 }

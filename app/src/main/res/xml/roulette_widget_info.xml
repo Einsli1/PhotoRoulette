@@ -1,0 +1,10 @@
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:minWidth="250dp" android:minHeight="110dp"
+    android:targetCellWidth="4" android:targetCellHeight="2"
+    android:resizeMode="horizontal|vertical"
+    android:minResizeWidth="235dp" android:minResizeHeight="110dp"
+    android:widgetCategory="home_screen"
+    android:updatePeriodMillis="3600000"
+    android:description="@string/widget_description"
+    android:previewLayout="@layout/roulette_widget"
+    android:initialLayout="@layout/roulette_widget" />

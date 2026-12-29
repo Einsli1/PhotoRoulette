@@ -1,6 +1,5 @@
 package com.einsli.photoroulette.ui
 
-import android.app.Activity
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.BoundsTransform
 import androidx.compose.animation.ExperimentalSharedTransitionApi
@@ -798,7 +797,7 @@ fun SharedTransitionScope.SharedPhotoPreview(
  */
 @Composable
 internal fun SyncStatusBarWithChrome(hidden: Boolean) {
-    val activity = LocalContext.current as? Activity
+    val activity = androidx.activity.compose.LocalActivity.current
     LaunchedEffect(hidden) {
         val window = activity?.window ?: return@LaunchedEffect
         val controller = window.insetsController ?: return@LaunchedEffect

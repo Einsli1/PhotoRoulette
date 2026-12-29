@@ -50,7 +50,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -127,6 +126,7 @@ internal fun MediaGridScreen(
     thumbDecodeScale: Float = 1f,
     /** 是否显示右缘滚动条（回收站 true；选择模式下自动改为非交互）。 */
     scrollBar: Boolean = false,
+    showSizes: Boolean = false,
     /** 选择模式配置，null = 不启用。回收站（恢复/彻底删除）与回忆时光机（移入回收站）共用。 */
     selection: MediaGridSelection? = null,
     /** 普通模式头部内容。参数 = 进入选择模式的回调（未启用选择模式时为 null）。
@@ -217,7 +217,7 @@ internal fun MediaGridScreen(
     var headerHeightPx by remember { mutableIntStateOf(0) }
     // 页面头部悬浮+顶部渐变后内容延伸到状态栏之下：状态栏图标强制白色（无论 App 主题），
     // 离开页面恢复。
-    val activity = LocalContext.current as? android.app.Activity
+    val activity = androidx.activity.compose.LocalActivity.current
     DisposableEffect(activity) {
         val window = activity?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
@@ -366,6 +366,14 @@ internal fun MediaGridScreen(
                                             )
                                             // 设计图视频角标：左下角小播放三角 + 时长（无居中大播放钮）。
                                             GridVideoBadge(photo, Modifier.fillMaxSize())
+                                            if (showSizes && photo.size > 0) {
+                                                Text(
+                                                    formatCapacity(photo.size), color = Color.White, fontSize = 11.sp,
+                                                    modifier = Modifier.align(Alignment.TopStart).padding(4.dp)
+                                                        .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
+                                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                                )
+                                            }
                                             // 右下角圆形选择圈：选择模式下所有格子都显示（未选=半透明
                                             // 白描边空心圈、已选=实心蓝勾），点圆圈切换选中（不触发
                                             // 预览），照片本身不变色。
@@ -442,8 +450,14 @@ internal fun MediaGridScreen(
                                     IconButton(onClick = { selectMode = false; selected = emptySet() }) {
                                         Icon(Icons.Default.Close, "退出选择", tint = Color.White)
                                     }
+                                    val capacity = remember(photos, selected, showSizes) {
+                                        if (showSizes && selected.isNotEmpty()) {
+                                            val bytes = photos.sumOf { if (it.mediaId in selected) it.size else 0L }
+                                            " · ${formatCapacity(bytes)}"
+                                        } else ""
+                                    }
                                     Text(
-                                        "已选择${selected.size}项",
+                                        "已选择${selected.size}项$capacity",
                                         color = Color.White,
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 17.sp,

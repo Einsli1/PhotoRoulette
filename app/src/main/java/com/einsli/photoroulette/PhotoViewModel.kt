@@ -7,9 +7,13 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.einsli.photoroulette.data.*
 import com.einsli.photoroulette.media.PreviewCache
+import com.einsli.photoroulette.worker.RouletteWidget
+import com.einsli.photoroulette.model.CleanupCategory
 import com.einsli.photoroulette.model.PhotoItem
 import com.einsli.photoroulette.model.toItem
 import com.einsli.photoroulette.model.toItems
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -63,7 +67,7 @@ data class HomeStats(
     // 回收站里「当前还在」的照片大小合计（回收站页头部用）。
     val trashBytes: Long = 0,
     val memory: MemoryInfo? = null,
-    // 累计释放空间：所有整理过且没保留的照片大小之和（含已被系统回收站清掉、gone=1 的行）。
+    // 累计释放空间：只累计已确认清除的回收站文件大小。
     val freedBytes: Long = 0,
 )
 
@@ -306,6 +310,15 @@ class PhotoViewModel(private val repository: PhotoRepository, private val settin
             restoreSession()
         }
         reconcileQuietly()
+        // Coalesce quick swipes. Periodic updates also run when the app isn't open.
+        viewModelScope.launch {
+            combine(settings, statsCounters, counts) { config, stats, counts -> Triple(config, stats, counts) }
+                .distinctUntilChanged()
+                .collectLatest {
+                    delay(400)
+                    RouletteWidget.refresh(settingsRepository.appContext)
+                }
+        }
         // Seed the lifetime counters from the current DB state on the first run after upgrade,
         // so existing installs don't start at zero. No-op afterwards.
         viewModelScope.launch {
@@ -313,6 +326,72 @@ class PhotoViewModel(private val repository: PhotoRepository, private val settin
             val kept = repository.keptCount.first()
             settingsRepository.backfillStatsCountersIfAbsent(kept, (processed - kept).coerceAtLeast(0))
         }
+    }
+
+    internal suspend fun analysisCandidates() = withContext(Dispatchers.IO) { repository.cleanupCandidates().toItems() }
+    internal suspend fun history(): List<PhotoDao.MonthSummary> = repository.history()
+    internal suspend fun memories() = withContext(Dispatchers.IO) {
+        val known = memoryCandidatesItems.first().associateBy { it.mediaId }
+        repository.journalPhotos().map { photo -> known[photo.mediaId] ?: photo.toItem() }
+    }
+
+    internal suspend fun cleanupGroups() = withContext(Dispatchers.IO) {
+        val items = repository.cleanupCandidates().toItems()
+        CleanupCategory.entries.associateWith { category ->
+            val group = items.filter(category::includes)
+            if (category == CleanupCategory.LargeVideos) group.sortedByDescending { it.size } else group
+        }
+    }
+
+    internal fun confirmCleanup(items: List<PhotoItem>) = viewModelScope.launch {
+        repository.recordCleanup(items.map {
+            PhotoEntity(it.mediaId, it.uri, it.displayName, it.dateTaken, it.mimeType, it.album, it.size, it.duration)
+        })
+        settingsRepository.updateStatsCounters(0, items.size)
+        resyncSession(buildVersion)
+    }
+
+    internal data class SimilarScan(
+        val checked: Int = 0,
+        val total: Int = 0,
+        val found: Int = 0,
+        val skipped: Int = 0,
+        val groups: List<List<PhotoItem>>? = null,
+        val failed: Boolean = false,
+    )
+
+    private val scanState = MutableStateFlow(SimilarScan())
+    internal val similarScan = scanState.asStateFlow()
+    private var similarJob: Job? = null
+    @Volatile private var finishEarly = false
+
+    fun startSimilarScan() {
+        if (similarJob != null) return
+        finishEarly = false
+        similarJob = viewModelScope.launch {
+            try {
+                val config = settingsRepository.settings.first()
+                val job = coroutineContext[Job]!!
+                val groups = repository.findSimilar(config) { checked, total, found, skipped ->
+                    if (job.isActive) scanState.value = SimilarScan(checked, total, found, skipped)
+                    !finishEarly
+                }
+                scanState.value = scanState.value.copy(groups = groups.map { it.toItems() })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Similar photo scan failed", e)
+                scanState.value = SimilarScan(failed = true)
+            }
+        }
+    }
+
+    fun finishSimilarScan() { finishEarly = true }
+
+    fun clearSimilarScan() {
+        similarJob?.cancel()
+        similarJob = null
+        scanState.value = SimilarScan()
     }
 
     fun scan() = reload()
@@ -381,12 +460,12 @@ class PhotoViewModel(private val repository: PhotoRepository, private val settin
         if (version != buildVersion) return  // 期间用户重建了会话,旧的对账结果不覆盖新队列
         val ids = cur.queue.map { it.mediaId }
         val live = repository.liveQueuePhotos(ids)
-        if (live.size == ids.size) return  // 队列照片没有受影响
+        if (version != buildVersion || session.value !== cur || live.size == ids.size) return
         val byId = live.associateBy { it.mediaId }
         val newQueue = ids.mapNotNull { byId[it] }
-        val curId = cur.current?.mediaId
-        val newPos = curId?.let { id -> newQueue.indexOfFirst { it.mediaId == id } }?.takeIf { it >= 0 }
-            ?: cur.position.coerceAtMost(newQueue.size)
+        // 批量清理可能同时移除当前项与它之前的照片，不能复用旧下标。
+        val newPos = ids.take(cur.position).count { it in byId }
+        undoStack.removeAll { it.mediaId !in byId }
         Log.d(TAG, "resync session: ${ids.size} -> ${newQueue.size} photos, position ${cur.position} -> $newPos")
         session.value = cur.copy(queue = newQueue.toItems(), position = newPos)
         cardShownAt = SystemClock.elapsedRealtime()
@@ -421,6 +500,12 @@ class PhotoViewModel(private val repository: PhotoRepository, private val settin
     fun startSession() {
         restoreSession()
         reconcileQuietly()
+    }
+
+    private var lastWrite: Job? = null
+    private fun writeAction(block: suspend () -> Unit) {
+        val previous = lastWrite
+        lastWrite = viewModelScope.launch { previous?.join(); block() }
     }
 
     fun action(mediaId: Long, state: PhotoState, dir: Int, userTouchedAt: Long): Boolean {
@@ -468,7 +553,7 @@ class PhotoViewModel(private val repository: PhotoRepository, private val settin
         lastActionAt = now
         undoStack.addLast(UndoEntry(photo.mediaId, photo.state, dir))
         val queueIds = cur.queue.map { it.mediaId }
-        viewModelScope.launch {
+        writeAction {
             repository.apply(photo.mediaId, state)
             repository.savePosition(newPos, queueIds)
             when (state) {
@@ -498,12 +583,12 @@ class PhotoViewModel(private val repository: PhotoRepository, private val settin
         ghostLockUntil = 0L
         cardShownAt = SystemClock.elapsedRealtime()
         lastActionAt = SystemClock.elapsedRealtime()
-        viewModelScope.launch {
+        writeAction {
             repository.apply(entry.mediaId, oldState)
             repository.savePosition(idx, cur.queue.map { it.mediaId })
             // Reverse this action's own counter contribution (dir: 1=keep, -1=delete).
             if (entry.dir == 1) settingsRepository.updateStatsCounters(-1, 0)
-            else settingsRepository.updateStatsCounters(0, -1)
+            else if (entry.dir == -1) settingsRepository.updateStatsCounters(0, -1)
         }
     }
 
@@ -528,11 +613,21 @@ class PhotoViewModel(private val repository: PhotoRepository, private val settin
      *  inTrash=1,建队列 SQL 本来就排除,不用等对账),对账照旧后台补跑。 */
     fun nextSession() = viewModelScope.launch { Log.d(TAG, "nextSession() starting"); repository.startNextSession(); Log.d(TAG, "nextSession() calling startSession"); startSession() }
     // Activity 层同样只给 UI 模型(评审 中-6):回收站 URI 校验只需要 uri/mediaId。
-    suspend fun pendingDeletes(): List<PhotoItem> = repository.pendingDeletes().toItems()
-    fun confirmDeleted(ids: List<Long>) = viewModelScope.launch { Log.d(TAG, "confirmDeleted(${ids.size} photos)"); repository.confirmDeleted(ids) }
+    suspend fun pendingDeletes(): List<PhotoItem> {
+        lastWrite?.join()
+        return repository.pendingDeletes().toItems()
+    }
+    fun finishRound(deleted: List<Long>) = viewModelScope.launch {
+        val chosen = deleted.toSet()
+        val spared = pendingDeletes().filter { it.mediaId !in chosen }
+        if (deleted.isNotEmpty()) repository.confirmDeleted(deleted)
+        spared.forEach { repository.apply(it.mediaId, PhotoState.KEEP) }
+        if (spared.isNotEmpty()) settingsRepository.updateStatsCounters(spared.size, -spared.size)
+        nextSession()
+    }
     suspend fun trashList(): List<PhotoItem> = repository.trashList().toItems()
     fun restoreFromTrash(ids: List<Long>) = viewModelScope.launch {
-        repository.restoreFromTrash(ids)
+        ids.chunked(800).forEach { repository.restoreFromTrash(it) }
         settingsRepository.updateStatsCounters(0, -ids.size)
     }
     fun revertPendingDeletes(ids: List<Long>) = viewModelScope.launch {
@@ -554,7 +649,7 @@ class PhotoViewModel(private val repository: PhotoRepository, private val settin
      *  再删一次,累计删除被重复计入。 */
     fun confirmDeletedFromMemory(ids: List<Long>) = viewModelScope.launch {
         Log.d(TAG, "confirmDeletedFromMemory(${ids.size} photos)")
-        repository.confirmTrashedFromMemory(ids, System.currentTimeMillis())
+        ids.chunked(800).forEach { repository.confirmTrashedFromMemory(it, System.currentTimeMillis()) }
         settingsRepository.updateStatsCounters(0, ids.size)
         resyncSession(buildVersion)
     }

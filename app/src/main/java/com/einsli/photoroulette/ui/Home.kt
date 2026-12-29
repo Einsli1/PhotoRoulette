@@ -9,6 +9,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.Compare
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.LocalFireDepartment
@@ -41,6 +43,9 @@ fun Home(
     onStart: () -> Unit,
     onScan: () -> Unit,
     onOpenMemory: () -> Unit,
+    onSimilar: () -> Unit,
+    onCleanup: () -> Unit,
+    onExplore: () -> Unit,
     previewModifier: Modifier = Modifier,
 ) {
     val dc = designColors()
@@ -58,9 +63,9 @@ fun Home(
             // Minimal top elastic space — the content hugs the top so the task card and its
             // photo preview get as much room as possible.
             Spacer(Modifier.weight(0.02f))
-            Header()
+            Header(onExplore)
             Spacer(Modifier.height(12.dp))
-            TodayTaskCard(state, onStart, onScan, previewModifier)
+            TodayTaskCard(state, onStart, onScan, onSimilar, onCleanup, previewModifier)
             Spacer(Modifier.height(16.dp))
             ProgressSection(state)
             Spacer(Modifier.height(14.dp))
@@ -74,7 +79,7 @@ fun Home(
 }
 
 @Composable
-private fun Header() {
+private fun Header(onExplore: () -> Unit) {
     val dc = designColors()
     Row(
         Modifier
@@ -105,6 +110,10 @@ private fun Header() {
             )
         }
         Spacer(Modifier.width(12.dp))
+        FilledTonalButton(onClick = onExplore, contentPadding = PaddingValues(horizontal = 12.dp)) {
+            Text("探索", fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.width(10.dp))
         // App icon: light theme uses icon.png, dark theme uses dark_icon.png. Shown full
         // inside a rounded-rectangle frame (no circular crop, no zoom-to-hide-margin).
         val iconRes = if (dc.isDark) R.drawable.dark_icon else R.drawable.icon
@@ -124,10 +133,24 @@ private fun Header() {
     }
 }
 
+@Composable
+private fun HomeTool(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, onClick: () -> Unit) {
+    val dc = designColors()
+    Row(
+        Modifier.clip(CircleShape).background(dc.navIndicator).clickable(onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, Modifier.size(16.dp), tint = dc.accentText)
+        Spacer(Modifier.width(4.dp))
+        Text(label, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = dc.accentText)
+    }
+}
+
 internal val taskPreviewRadius = 14.dp
 
 @Composable
-private fun TodayTaskCard(state: AppUiState, onStart: () -> Unit, onScan: () -> Unit, previewModifier: Modifier) {
+private fun TodayTaskCard(state: AppUiState, onStart: () -> Unit, onScan: () -> Unit, onSimilar: () -> Unit, onCleanup: () -> Unit, previewModifier: Modifier) {
     val dc = designColors()
     val session = state.session
     val remaining = state.remaining
@@ -169,6 +192,10 @@ private fun TodayTaskCard(state: AppUiState, onStart: () -> Unit, onScan: () -> 
             )
             Spacer(Modifier.width(7.dp))
             Text("今日任务", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = dc.ink)
+            Spacer(Modifier.weight(1f))
+            HomeTool("相似照片", Icons.Default.Compare, onSimilar)
+            Spacer(Modifier.width(6.dp))
+            HomeTool("专项清理", Icons.Default.CleaningServices, onCleanup)
         }
         Spacer(Modifier.height(6.dp))
         Card(
@@ -353,7 +380,7 @@ private fun StatsRow(state: AppUiState) {
                 badge = dc.badgeSpace,
                 icon = { Icon(Icons.Default.Delete, null, tint = dc.badgeSpaceIcon, modifier = Modifier.size(18.dp)) },
                 value = formatCapacity(stats.freedBytes),
-                label = "释放空间"
+                label = "已清除估算"
             )
             StatItem(
                 modifier = Modifier.weight(1f),

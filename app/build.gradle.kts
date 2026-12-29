@@ -48,7 +48,7 @@ android {
 
     defaultConfig {
         applicationId = "com.einsli.photoroulette"
-        minSdk = 36
+        minSdk = 33
         targetSdk = 36
         versionCode = 16
         versionName = "1.8"
@@ -96,7 +96,9 @@ ksp {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.activity:activity-compose:1.10.0")

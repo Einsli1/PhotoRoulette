@@ -2,8 +2,12 @@ package com.einsli.photoroulette.data
 
 import android.util.Log
 import com.einsli.photoroulette.media.MediaScanner
+import com.einsli.photoroulette.media.SimilarityIndex
+import com.einsli.photoroulette.media.signature
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 
 data class SessionQueue(val position: Int, val queue: List<PhotoEntity>)
@@ -38,6 +42,65 @@ class PhotoRepository(private val dao: PhotoDao, private val scanner: MediaScann
         }
     }
 
+    private fun reviewable() = scanner.reviewableIds() - Journal(settings.appContext).capsules()
+
+    suspend fun history(): List<PhotoDao.MonthSummary> = dao.history()
+
+    suspend fun journalPhotos() = withContext(Dispatchers.IO) {
+        val journal = Journal(settings.appContext)
+        val excluded = dao.excludedFromCleanup().toHashSet()
+        val config = settings.settings.first()
+        val albums = config.includedAlbums.map { it.uppercase() }.toSet()
+        val saved = journal.capsules() + journal.annotated()
+        scanner.scan(false, true).filter {
+            it.mediaId !in excluded && (it.mediaId in saved ||
+                ((albums.isEmpty() || it.album.uppercase() in albums) &&
+                 (config.includeScreenshots || !it.album.contains("screenshot", true))))
+        }
+    }
+
+    suspend fun cleanupCandidates(): List<PhotoEntity> = withContext(Dispatchers.IO) {
+        val excluded = dao.excludedFromCleanup().toHashSet()
+        val allowed = reviewable()
+        scanner.scan(includeVideos = true, includeScreenshots = true).filter { it.mediaId !in excluded && it.mediaId in allowed }
+    }
+
+    suspend fun recordCleanup(items: List<PhotoEntity>) =
+        dao.recordCleanup(items, System.currentTimeMillis())
+
+    suspend fun findSimilar(
+        config: AppSettings,
+        progress: (checked: Int, total: Int, groups: Int, skipped: Int) -> Boolean,
+    ): List<List<PhotoEntity>> = withContext(Dispatchers.IO) {
+        val (start, end) = dateRange(config)
+        val allowed = reviewable()
+        val photos = upsertFromScan(config).filter {
+            it.mediaId in allowed &&
+            it.mimeType.startsWith("image/") && (start == null || it.dateTaken >= start) &&
+                (end == null || it.dateTaken < end)
+        }
+        val index = SimilarityIndex<PhotoEntity>()
+        val resolver = settings.appContext.contentResolver
+        var checked = 0
+        var skipped = 0
+        progress(0, photos.size, 0, 0)
+        for (batch in photos.chunked(500)) {
+            val live = dao.byIds(batch.map { it.mediaId }).filter {
+                it.state != PhotoState.DELETE_PENDING && it.state != PhotoState.DELETE
+            }.mapTo(hashSetOf()) { it.mediaId }
+            for (photo in batch) {
+                ensureActive()
+                if (photo.mediaId in live) {
+                    val signature = resolver.signature(photo.uri)
+                    if (signature != null) index.add(photo, signature) else skipped++
+                }
+                checked++
+                if (!progress(checked, photos.size, index.count, skipped)) return@withContext index.results()
+            }
+        }
+        index.results()
+    }
+
     suspend fun scanGallery(config: AppSettings): Int = withContext(Dispatchers.IO) {
         upsertFromScan(config)
         dao.totalNow()
@@ -66,6 +129,13 @@ class PhotoRepository(private val dao: PhotoDao, private val scanner: MediaScann
      */
     suspend fun reconcile(config: AppSettings): ReconcileResult = withContext(Dispatchers.IO) {
         val scanned = upsertFromScan(config)
+        // Android 14+ selected-media access, or a missing image/video grant on 13,
+        // makes an absent row ambiguous. Never mark hidden media as permanently gone.
+        val fullAccess = listOf(android.Manifest.permission.READ_MEDIA_IMAGES,
+            android.Manifest.permission.READ_MEDIA_VIDEO).all {
+            settings.appContext.checkSelfPermission(it) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+        if (!fullAccess) return@withContext ReconcileResult(0, 0, 0)
         val snap = scanner.scanExisting()
         Log.d("Reconcile", "scanned=${scanned.size} existing=${snap.existing.size} trashed=${snap.trashed.size}")
         // 同一轮扫描有结果而存在性查询为空,说明后者出了问题:宁可不对账也不批量误删。
@@ -92,25 +162,24 @@ class PhotoRepository(private val dao: PhotoDao, private val scanner: MediaScann
     }
 
     suspend fun listAlbums(includeVideos: Boolean = false): List<String> = scanner.listAlbums(includeVideos)
-    suspend fun sessionQueue(config: AppSettings): SessionQueue {
+    suspend fun sessionQueue(config: AppSettings): SessionQueue = withContext(Dispatchers.IO) {
+        val allowed = try { reviewable() } catch (_: SecurityException) { emptySet() }
         val (savedIds, savedPos) = settings.currentQueue()
         if (savedIds.isNotEmpty()) {
-            val all = dao.byIds(savedIds).sortedBy { savedIds.indexOf(it.mediaId) }
-            // Resume only if the saved session still has photos left. A saved position at the
-            // end means the previous session was completed (or the photos were removed from the
-            // gallery); restoring it would leave the home screen with 0 remaining and a dead
-            // "start" button, so start a fresh session instead.
-            if (all.isNotEmpty() && savedPos < all.size) return SessionQueue(savedPos, all)
-            if (all.isNotEmpty()) settings.clearQueue()
+            val rows = dao.byIds(savedIds).associateBy { it.mediaId }
+            val before = savedIds.take(savedPos).mapNotNull { rows[it] }
+            val after = savedIds.drop(savedPos).filter { it in allowed }.mapNotNull { rows[it] }
+            if (after.isNotEmpty() || dao.pendingDeletes().isNotEmpty()) {
+                return@withContext SessionQueue(before.size, before + after)
+            }
         }
         val (minDate, maxDate) = dateRange(config)
-        val photos = when (config.strategy) {
-            "oldest" -> dao.oldestCandidates(config.dailyCount, minDate, maxDate)
-            "largest" -> dao.largestCandidates(config.dailyCount, minDate, maxDate)
-            else -> dao.randomCandidates(config.dailyCount, minDate, maxDate)
-        }
+        val ids = dao.candidateIds(config.strategy, minDate, maxDate, java.time.LocalDate.now().toString())
+            .asSequence().filter { it in allowed }.take(config.dailyCount).toList()
+        val rows = dao.byIds(ids).associateBy { it.mediaId }
+        val photos = ids.mapNotNull { rows[it] }
         if (photos.isNotEmpty()) settings.saveQueue(photos.map { it.mediaId })
-        return SessionQueue(0, photos)
+        SessionQueue(0, photos)
     }
     suspend fun savePosition(position: Int, queueIds: List<Long>) = settings.saveQueue(queueIds, position)
     /** 按 id 取仍然活着的行(gone=0 且不在回收站),顺序由调用方自己保持。 */
@@ -118,7 +187,10 @@ class PhotoRepository(private val dao: PhotoDao, private val scanner: MediaScann
     /** 会话队列原位重算用:按 id 取仍然存在的行,顺序由调用方自己保持。 */
     suspend fun liveQueuePhotos(ids: List<Long>): List<PhotoEntity> = photosByIds(ids)
     /** 应用动作:只需 mediaId + 目标状态(调用方持 UI 模型,不再把实体传回数据层)。 */
-    suspend fun apply(mediaId: Long, state: PhotoState) = dao.updateState(mediaId, state, if (state == PhotoState.SKIP) null else System.currentTimeMillis())
+    suspend fun apply(mediaId: Long, state: PhotoState) {
+        if (state == PhotoState.SKIP) dao.postpone(mediaId, java.time.LocalDate.now().plusDays(3).toString())
+        else dao.updateState(mediaId, state, if (state == PhotoState.UNSEEN) null else System.currentTimeMillis())
+    }
     suspend fun startNextSession() = settings.clearQueue()
     suspend fun pendingDeletes(): List<PhotoEntity> = dao.pendingDeletes()
     suspend fun confirmDeleted(ids: List<Long>) = dao.confirmDeleted(ids)
@@ -128,6 +200,6 @@ class PhotoRepository(private val dao: PhotoDao, private val scanner: MediaScann
     suspend fun trashList(): List<PhotoEntity> = dao.trashNow()
     suspend fun restoreFromTrash(ids: List<Long>) = dao.restoreFromTrash(ids)
     suspend fun revertPendingDeletes(ids: List<Long>) = dao.revertPendingDeletes(ids)
-    suspend fun deleteFromTrash(ids: List<Long>) = dao.deleteByIds(ids)
+    suspend fun deleteFromTrash(ids: List<Long>) = dao.recordPurged(ids)
     suspend fun reset() = dao.clear()
 }

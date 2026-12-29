@@ -2,6 +2,13 @@ package com.einsli.photoroulette.ui
 
 // 整理页（Review）：全屏滑动 保留/删除 + 撤销 + chrome 隐藏/显示，含 SwipePhoto 手势卡片。
 import android.os.SystemClock
+import android.provider.MediaStore
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.result.IntentSenderRequest
+import androidx.core.net.toUri
+import androidx.compose.material.icons.filled.Info
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -39,10 +46,10 @@ import com.einsli.photoroulette.ReviewSession
 import com.einsli.photoroulette.data.PhotoState
 import com.einsli.photoroulette.model.PhotoItem
 
-@Composable internal fun Review(session: ReviewSession?, onAction: (Long, PhotoState, Int, Long) -> Boolean, onUndo: () -> Unit, onDone: () -> Unit, onBack: () -> Unit) {
+@Composable internal fun Review(session: ReviewSession?, onAction: (Long, PhotoState, Int, Long) -> Boolean, onUndo: () -> Unit, pendingItems: suspend () -> List<PhotoItem>, onDone: (List<Long>) -> Unit, onBack: () -> Unit) {
     // 离开整理页前先把状态栏恢复（chrome 隐藏时状态栏也藏了；若等到分支销毁才恢复，
     // 主页首帧布局用的是"状态栏隐藏"的 insets，状态栏弹回时整页跳位闪一下）。
-    val reviewActivity = LocalContext.current as? android.app.Activity
+    val reviewActivity = androidx.activity.compose.LocalActivity.current
     fun leaveReview() {
         reviewActivity?.window?.insetsController?.show(android.view.WindowInsets.Type.statusBars())
         onBack()
@@ -92,14 +99,8 @@ import com.einsli.photoroulette.model.PhotoItem
         when {
             // No loading spinner: render nothing until the session is published.
             s == null -> Box(Modifier.fillMaxSize())
-            s.current == null -> Column(
-                Modifier.fillMaxSize().padding(horizontal = 40.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Text("本次完成！", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = dc.ink)
-                Spacer(Modifier.height(16.dp))
-                Button(onClick = onDone, Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(containerColor = dc.accent, contentColor = Color.White)) { Text("处理删除并继续整理") }
+            s.current == null -> key(s.sessionId) {
+                RoundSummary(s, pendingItems, onDone, onUndo, ::leaveReview)
             }
             else -> SwipePhoto(
                 session = s,
@@ -130,6 +131,9 @@ import com.einsli.photoroulette.model.PhotoItem
                 ) {
                     IconButton(onClick = ::leaveReview) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回", tint = Color.White) }
                     Text("本次整理", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White, modifier = Modifier.weight(1f))
+                    var details by remember { mutableStateOf(false) }
+                    IconButton(onClick = { details = true }) { Icon(Icons.Default.Info, "照片信息和回忆", tint = Color.White) }
+                    if (details) PhotoDetails(s.current!!) { details = false }
                     Text("剩余 ${s.remaining} / ${s.queue.size}", fontSize = 13.sp, color = Color.White.copy(alpha = 0.8f))
                 }
                 Spacer(Modifier.weight(1f))
@@ -141,10 +145,21 @@ import com.einsli.photoroulette.model.PhotoItem
 private fun formatTaken(taken: Long): String =
     if (taken <= 0L) "" else SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(taken))
 
+internal fun swipeDirection(x: Float, threshold: Float) = when {
+    x <= -threshold -> -1
+    x >= threshold -> 1
+    else -> 0
+}
+
+internal fun gestureDirection(x: Float, y: Float, threshold: Float) =
+    if (kotlin.math.abs(y) > kotlin.math.abs(x)) 2 * swipeDirection(y, threshold)
+    else swipeDirection(x, threshold)
+
 @Composable private fun SwipePhoto(session: ReviewSession, onAction: (Long, PhotoState, Int, Long) -> Boolean, onUndo: () -> Unit, onTap: () -> Unit, videoBarBottomInset: Dp, chromeProgress: Float, chromeExitPx: Float, statusBarTop: Dp) {
     val dc = designColors()
     val photo = session.current!!
     val next = session.queue.getOrNull(session.position + 1)
+    val view = androidx.compose.ui.platform.LocalView.current
     val swipeThreshold = with(LocalDensity.current) { 120.dp.toPx() }
     val flyOutDistance = with(LocalDensity.current) { 1600.dp.toPx() }
     // Timestamp of the last real pointer event (drag or tap) in this screen. The MIUI
@@ -185,6 +200,12 @@ private fun formatTaken(taken: Long): String =
     }
     // 全屏占位小图（ZoomablePhoto 的大图解码完成前先显示它，避免空白）。
     val context = LocalContext.current
+    var requestedFavorite by rememberSaveable { mutableLongStateOf(-1L) }
+    val favorite = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
+        if (it.resultCode == android.app.Activity.RESULT_OK && requestedFavorite == photo.mediaId) {
+            onAction(photo.mediaId, PhotoState.KEEP, 1, SystemClock.elapsedRealtime())
+        }
+    }
     val placeholderSize = remember { CoilSize(480, 480) }
     val placeholder = remember(photo.uri, placeholderSize) { photoThumbRequest(context, photo, placeholderSize) }
 
@@ -219,23 +240,40 @@ private fun formatTaken(taken: Long): String =
                     rotationZ = (dragX / 35f).coerceIn(-25f, 25f)
                 }
                 .background(Color.Black)
-                .pointerInput(photo.mediaId) {
+                .pointerInput(photo.mediaId, swipeThreshold) {
+                    var feedbackDir = 0
                     detectDragGestures(
+                        onDragStart = { feedbackDir = 0 },
+                        onDragCancel = { dragX = 0f; dragY = 0f },
                         onDrag = { change, amount ->
                             change.consume()
                             dragX += amount.x; dragY += amount.y
+                            val direction = gestureDirection(dragX, dragY, swipeThreshold)
+                            if (direction != 0 && feedbackDir != direction) {
+                                view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                                feedbackDir = direction
+                            }
                         },
                         onDragEnd = {
-                            val dir: Int
-                            val state: PhotoState
-                            when {
-                                dragX < -swipeThreshold -> { dir = -1; state = PhotoState.DELETE_PENDING }
-                                dragX > swipeThreshold -> { dir = 1; state = PhotoState.KEEP }
-                                else -> { dir = 0; state = PhotoState.KEEP }
+                            val dir = gestureDirection(dragX, dragY, swipeThreshold)
+                            val state = when (dir) {
+                                -2 -> PhotoState.SKIP
+                                -1 -> PhotoState.DELETE_PENDING
+                                else -> PhotoState.KEEP
                             }
                             val startX = dragX
                             val startY = dragY
-                            if (dir != 0) {
+                            if (dir == 2) {
+                                dragX = 0f
+                                dragY = 0f
+                                try {
+                                    val request = MediaStore.createFavoriteRequest(context.contentResolver, listOf(photo.uri.toUri()), true)
+                                    requestedFavorite = photo.mediaId
+                                    favorite.launch(IntentSenderRequest.Builder(request.intentSender).build())
+                                } catch (_: Exception) {
+                                    android.widget.Toast.makeText(context, "系统无法收藏这张照片", android.widget.Toast.LENGTH_SHORT).show()
+                                }
+                            } else if (dir != 0) {
                                 // Reset the top photo's offset synchronously so the next photo starts
                                 // centered once the session advances; the swiped photo keeps flying
                                 // out via [flyingPhoto]/[flyingX]/[flyingY].
@@ -246,7 +284,7 @@ private fun formatTaken(taken: Long): String =
                                 // is still current, so a ghost drag can never advance the next photo.
                                 if (onAction(photo.mediaId, state, dir, userTouchedAt)) {
                                     val dirX = if (startX < 0f) -1f else 1f
-                                    val endX = dirX * flyOutDistance
+                                    val endX = if (dir == -2) 0f else dirX * flyOutDistance
                                     flyingPhoto = photo
                                     flyingX = startX
                                     flyingY = startY
@@ -256,7 +294,7 @@ private fun formatTaken(taken: Long): String =
                                             val t = ((System.currentTimeMillis() - start).toFloat() / 180f).coerceIn(0f, 1f)
                                             val eased = 1f - (1f - t) * (1f - t)
                                             flyingX = startX + (endX - startX) * eased
-                                            flyingY = startY * (1f - eased)
+                                            flyingY = startY * (1f - eased) - if (dir == -2) flyOutDistance * eased else 0f
                                             if (t >= 1f) break
                                             withFrameMillis { }
                                         }
@@ -341,7 +379,7 @@ private fun formatTaken(taken: Long): String =
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    formatTaken(photo.dateTaken),
+                    formatTaken(photo.dateTaken) + "  ·  ↑ 三天后再看   ↓ 收藏",
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
                         .background(Color.Black.copy(alpha = 0.45f))

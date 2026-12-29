@@ -1,11 +1,16 @@
 package com.einsli.photoroulette
 
 import android.Manifest
-import android.app.RecoverableSecurityException
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.foundation.layout.Box
+import com.einsli.photoroulette.ui.LockGate
+import com.einsli.photoroulette.ui.authenticate
 import android.content.Intent
-import android.content.IntentSender
 import android.content.pm.PackageManager
-import android.net.Uri
+import androidx.core.net.toUri
 import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Log
@@ -43,36 +48,48 @@ class MainActivity : ComponentActivity() {
     // 每次"/通知点开直达整理页"请求 +1,驱动 Compose 侧重新导航(冷启动时由初始值直接落到整理页)。
     private val openReviewRequest = mutableIntStateOf(0)
     private val permissionLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
-        if (granted.values.any { it }) Toast.makeText(this, "已授权相册访问，请点击“重新扫描相册”选择要包含的相册。", Toast.LENGTH_LONG).show()
+        if (granted.any { (key, allowed) -> allowed && key != Manifest.permission.POST_NOTIFICATIONS }) {
+            viewModel.reload()
+            Toast.makeText(this, "已授权相册访问，请点击“重新扫描相册”选择要包含的相册。", Toast.LENGTH_LONG).show()
+        }
     }
     private val deleteLauncher = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         if (result.resultCode == RESULT_OK && pendingIds.isNotEmpty()) {
             when (pendingOp) {
-                PendingOp.TRASH -> {
-                    viewModel.confirmDeleted(pendingIds)
-                    // The user accepted the trash request, so now continue to a fresh session.
-                    viewModel.nextSession()
-                }
+                PendingOp.TRASH -> viewModel.finishRound(pendingIds)
                 PendingOp.RESTORE -> viewModel.restoreFromTrash(pendingIds)
                 // 回忆时光机的删除:系统确认后才落库 + 计统计(见 moveMemoryToTrash)。
                 PendingOp.MEMORY_TRASH -> viewModel.confirmDeletedFromMemory(pendingIds)
                 null -> {}
             }
-        } else if (pendingOp == PendingOp.TRASH && pendingIds.isNotEmpty()) {
-            // User declined the trash request. Undo the delete-pending marking so these photos
-            // re-enter the review pool instead of staying stuck as never-trashed pending items.
-            // Deliberately do NOT start the next session here: continuing on a decline is what
-            // made the declined photos appear to "jump away" by themselves.
-            viewModel.revertPendingDeletes(pendingIds)
         }
-        // 回忆时光机(PendingOp.MEMORY_TRASH)被拒绝时无需回退:那条路径在用户确认之前
-        // 一行 DB 都没动,直接丢掉 pendingIds 即可。
+        // Cancellation leaves the reviewed batch intact for edits or retry.
         pendingOp = null
         pendingIds = emptyList()
     }
 
+    private val journal by lazy { Journal(this) }
+    private val locked = mutableStateOf(false)
+    private val openExplore = mutableIntStateOf(0)
+
+    override fun onStop() {
+        if (journal.locked) locked.value = true
+        super.onStop()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("op", pendingOp?.name)
+        outState.putLongArray("ids", pendingIds.toLongArray())
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        locked.value = journal.locked
+        setRecentsScreenshotEnabled(!journal.locked && !journal.privateMode)
+        pendingOp = savedInstanceState?.getString("op")?.let(PendingOp::valueOf)
+        pendingIds = savedInstanceState?.getLongArray("ids")?.toList().orEmpty()
+        if (intent.getBooleanExtra("capsule", false)) openExplore.intValue = 1
         // 图片加载器的全局配置（视频帧解码器 + 40% 内存缓存）统一在 PhotoRouletteApp
         // 的 newImageLoader() 里，不要在这里再调 Coil.setImageLoader 覆盖单例——覆盖
         // 不合并配置，会把那里的 40% 内存缓存整体顶掉（历史坑，见该文件注释）。
@@ -80,22 +97,31 @@ class MainActivity : ComponentActivity() {
         // 用设置的提醒时间重排每日闹钟(不依赖上一次打开时硬编码的 20:00)。DataStore 读取失败时
         // 退回默认时间,保证闹钟总能被注册。
         rescheduleFromSettings()
-        requestPermissionsIfNeeded()
+        if (!locked.value) requestPermissionsIfNeeded()
         setContent {
-            PhotoRouletteApp(
-                viewModel = viewModel,
-                onAction = { mediaId, state, dir, userTouchedAt -> viewModel.action(mediaId, state, dir, userTouchedAt) },
-                onCommitDeletes = ::movePendingToTrash,
-                onRestoreFromTrash = ::restoreFromSystemTrash,
-                onMemoryDelete = ::moveMemoryToTrash,
-                openReviewRequest = openReviewRequest.intValue
-            )
+            // Preserve launcher registrations while removing all visible and accessible content.
+            Box(if (locked.value) Modifier.alpha(0f).clearAndSetSemantics {} else Modifier) {
+                PhotoRouletteApp(
+                    viewModel = viewModel,
+                    onAction = { mediaId, state, dir, userTouchedAt -> viewModel.action(mediaId, state, dir, userTouchedAt) },
+                    onCommitDeletes = ::movePendingToTrash,
+                    onRestoreFromTrash = ::restoreFromSystemTrash,
+                    onMemoryDelete = ::moveMemoryToTrash,
+                    openReviewRequest = openReviewRequest.intValue,
+                    openExploreRequest = openExplore.intValue
+                )
+            }
+            if (locked.value) LockGate { authenticate {
+                locked.value = false
+                requestPermissionsIfNeeded()
+            } }
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (intent.getBooleanExtra("capsule", false)) openExplore.intValue++
         if (intent.getBooleanExtra(EXTRA_OPEN_REVIEW, false)) openReviewRequest.intValue++
     }
 
@@ -109,117 +135,60 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestPermissionsIfNeeded() {
-        val permissions = listOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.POST_NOTIFICATIONS)
+        val permissions = mutableListOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.POST_NOTIFICATIONS)
+        if (android.os.Build.VERSION.SDK_INT >= 34) {
+            val partial = Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+            if (checkSelfPermission(partial) == PackageManager.PERMISSION_GRANTED) {
+                permissions.remove(Manifest.permission.READ_MEDIA_IMAGES)
+                permissions.remove(Manifest.permission.READ_MEDIA_VIDEO)
+            } else if (checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) != PackageManager.PERMISSION_GRANTED ||
+                checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO) != PackageManager.PERMISSION_GRANTED) {
+                permissions.add(partial)
+            }
+        }
         if (permissions.any { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }) permissionLauncher.launch(permissions.toTypedArray())
     }
 
-    private fun movePendingToTrash() = lifecycleScope.launch {
-        val photos = viewModel.pendingDeletes()
-        if (photos.isEmpty()) {
-            // Nothing was marked for deletion this round, so there is nothing to confirm:
-            // continue straight to a fresh session.
-            viewModel.nextSession()
-            return@launch
-        }
-        // Validate each URI before calling createTrashRequest — photos may have been
-        // deleted externally, and passing a stale URI to MediaStore throws
-        // IllegalArgumentException ("Invalid Uri") which crashes the app.
-        // contentResolver.query 是同步 binder IPC,逐条校验不能留在主线程
-        // (批量时串行阻塞 N 次);withContext 结束后自动回主线程,后续 UI 操作不变。
-        val valid = withContext(Dispatchers.IO) {
-            photos.filter { photo ->
-                try {
-                    contentResolver.query(Uri.parse(photo.uri), null, null, null, null)?.use { it.count > 0 } ?: false
-                } catch (_: Exception) { false }
-            }
-        }
-        // Silently remove records for photos that no longer exist on the system.
-        // mediaId 判定用 HashSet:valid 是 List,逐条 `it !in valid` 是 O(n²),批量时会卡主线程。
-        val validIds = valid.mapTo(HashSet()) { it.mediaId }
-        val gone = photos.filter { it.mediaId !in validIds }
-        if (gone.isNotEmpty()) {
-            viewModel.deleteFromTrash(gone.map { it.mediaId })
-        }
-        if (valid.isEmpty()) {
-            // All photos were already gone — no trash dialog needed, continue.
-            viewModel.nextSession()
-            return@launch
-        }
-        pendingOp = PendingOp.TRASH
-        pendingIds = valid.map { it.mediaId }
-        try {
-            val request = MediaStore.createTrashRequest(contentResolver, valid.map { Uri.parse(it.uri) }, true)
-            deleteLauncher.launch(IntentSenderRequest.Builder(request.intentSender).build())
-        } catch (e: IllegalArgumentException) {
-            // System still rejected the URIs — confirm locally and move on.
-            viewModel.confirmDeleted(pendingIds)
-            viewModel.nextSession()
-        } catch (security: RecoverableSecurityException) {
-            deleteLauncher.launch(IntentSenderRequest.Builder(security.userAction.actionIntent.intentSender).build())
-        }
-    }
+    private var preparing = false
 
-    private fun restoreFromSystemTrash(ids: List<Long>) = lifecycleScope.launch {
-        val photos = viewModel.trashList().filter { it.mediaId in ids }
-        if (photos.isEmpty()) return@launch
-        // Filter out photos whose URIs are no longer valid (deleted externally).
-        // 同 movePendingToTrash:逐条 query 是阻塞 IO,移入 Dispatchers.IO。
-        val valid = withContext(Dispatchers.IO) {
-            photos.filter { photo ->
-                try {
-                    contentResolver.query(Uri.parse(photo.uri), null, null, null, null)?.use { it.count > 0 } ?: false
-                } catch (_: Exception) { false }
-            }
-        }
-        if (valid.isEmpty()) {
-            // All selected photos are already gone — just remove them from our DB.
-            viewModel.deleteFromTrash(photos.map { it.mediaId })
-            return@launch
-        }
-        pendingOp = PendingOp.RESTORE
-        pendingIds = valid.map { it.mediaId }
-        try {
-            val request = MediaStore.createTrashRequest(contentResolver, valid.map { Uri.parse(it.uri) }, false)
-            deleteLauncher.launch(IntentSenderRequest.Builder(request.intentSender).build())
-        } catch (e: IllegalArgumentException) {
-            // URIs rejected — clean up locally.
-            viewModel.deleteFromTrash(pendingIds)
-        } catch (security: RecoverableSecurityException) {
-            deleteLauncher.launch(IntentSenderRequest.Builder(security.userAction.actionIntent.intentSender).build())
-        }
-    }
+    private fun movePendingToTrash(ids: List<Long>) = requestChange(PendingOp.TRASH, ids)
+    private fun moveMemoryToTrash(ids: List<Long>) = requestChange(PendingOp.MEMORY_TRASH, ids)
+    private fun restoreFromSystemTrash(ids: List<Long>) = requestChange(PendingOp.RESTORE, ids)
 
-    /**
-     * 回忆时光机的删除:选中的照片移入系统回收站(不是彻底删除),与整理页左滑删除同一语义。
-     * 与整理页的差别是落库时机——整理页左滑即标 DELETE_PENDING,这里在用户确认系统回收站
-     * 请求之前一行 DB 都不动(取消/杀进程都不留中间态要回退),确认后由
-     * [PhotoViewModel.confirmDeletedFromMemory] 落库并把删除张数计进累计统计。
-     */
-    private fun moveMemoryToTrash(ids: List<Long>) = lifecycleScope.launch {
-        val photos = viewModel.photosForMemoryDelete(ids)
-        if (photos.isEmpty()) return@launch
-        // 同 movePendingToTrash:逐条 contentResolver.query 是同步 binder IPC,移入 Dispatchers.IO。
-        val valid = withContext(Dispatchers.IO) {
-            photos.filter { photo ->
-                try {
-                    contentResolver.query(Uri.parse(photo.uri), null, null, null, null)?.use { it.count > 0 } ?: false
-                } catch (_: Exception) { false }
+    private fun requestChange(op: PendingOp, ids: List<Long>) {
+        if (preparing || pendingOp != null) return
+        preparing = true
+        lifecycleScope.launch {
+            try {
+                val request = withContext(Dispatchers.IO) {
+                    val items = when (op) {
+                        PendingOp.TRASH -> viewModel.pendingDeletes()
+                        PendingOp.RESTORE -> viewModel.trashList()
+                        PendingOp.MEMORY_TRASH -> ids.chunked(800).flatMap { viewModel.photosForMemoryDelete(it) }
+                    }
+                    val wanted = ids.toHashSet()
+                    val valid = items.filter { it.mediaId in wanted && (op == PendingOp.RESTORE || canTrash(it)) }
+                    if (valid.size != wanted.size) error("Protected or unavailable media")
+                    if (valid.isEmpty()) null else MediaStore.createTrashRequest(
+                        contentResolver, valid.map { it.uri.toUri() }, op != PendingOp.RESTORE)
+                }
+                if (request == null) {
+                    if (op == PendingOp.TRASH) viewModel.finishRound(emptyList())
+                    return@launch
+                }
+                pendingOp = op
+                pendingIds = ids
+                deleteLauncher.launch(IntentSenderRequest.Builder(request.intentSender).build())
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                pendingOp = null
+                pendingIds = emptyList()
+                Toast.makeText(this@MainActivity, "请取消勾选已收藏、封存或不可访问的项目，再分批重试", Toast.LENGTH_LONG).show()
+            } finally {
+                preparing = false
             }
-        }
-        // 已经不在系统里的照片直接跳过:不动 DB、不计统计,下一轮对账会把它删行/标 gone。
-        if (valid.isEmpty()) return@launch
-        pendingOp = PendingOp.MEMORY_TRASH
-        pendingIds = valid.map { it.mediaId }
-        try {
-            val request = MediaStore.createTrashRequest(contentResolver, valid.map { Uri.parse(it.uri) }, true)
-            deleteLauncher.launch(IntentSenderRequest.Builder(request.intentSender).build())
-        } catch (e: IllegalArgumentException) {
-            // URI 被系统拒绝(上面的存在性校验之后基本不会发生):什么都不做,交给对账。
-            Log.w("MainActivity", "memory trash request rejected for ${valid.size} photos", e)
-            pendingOp = null
-            pendingIds = emptyList()
-        } catch (security: RecoverableSecurityException) {
-            deleteLauncher.launch(IntentSenderRequest.Builder(security.userAction.actionIntent.intentSender).build())
         }
     }
 }

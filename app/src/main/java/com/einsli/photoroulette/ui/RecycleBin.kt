@@ -16,7 +16,18 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.LocalContext
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.result.IntentSenderRequest
+import androidx.core.net.toUri
+import android.provider.MediaStore
+import android.os.Bundle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -38,6 +49,16 @@ internal fun RecycleBin(
     onRestore: (List<Long>) -> Unit,
     onBack: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var validating by remember { mutableStateOf(false) }
+    var purging by rememberSaveable { mutableStateOf(longArrayOf()) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
+        if (it.resultCode == android.app.Activity.RESULT_OK) {
+            purging.toList().chunked(800).forEach { ids -> viewModel.deleteFromTrash(ids) }
+        }
+        purging = longArrayOf()
+    }
     MediaGridScreen(
         photos = items,
         onBack = onBack,
@@ -57,7 +78,38 @@ internal fun RecycleBin(
         // 不再包装）。彻底删除不可撤销，confirmDelete=true → 宫格/预览的删除都先弹确认框。
         selection = MediaGridSelection(
             onRestore = onRestore,
-            onDelete = { ids -> viewModel.deleteFromTrash(ids) },
+            onDelete = { ids ->
+                if (!validating && purging.isEmpty()) scope.launch {
+                    validating = true
+                    try {
+                        val selected = ids.toHashSet()
+                        val batch = items.filter { it.mediaId in selected }
+                        val request = withContext(Dispatchers.IO) {
+                            // A stale grid must never permanently delete an externally restored photo.
+                            val args = Bundle().apply {
+                                putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_ONLY)
+                            }
+                            val resolver = context.contentResolver
+                            val uri = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)
+                            val trashed = mutableSetOf<Long>()
+                            resolver.query(uri, arrayOf("_id", "is_trashed", "is_favorite"), args, null)?.use { cursor ->
+                                while (cursor.moveToNext()) {
+                                    if (cursor.getInt(1) == 1 && cursor.getInt(2) == 0) trashed.add(cursor.getLong(0))
+                                }
+                            }
+                            check(batch.size == selected.size && trashed.containsAll(selected))
+                            MediaStore.createDeleteRequest(resolver, batch.map { it.uri.toUri() })
+                        }
+                        purging = batch.map { it.mediaId }.toLongArray()
+                        launcher.launch(IntentSenderRequest.Builder(request.intentSender).build())
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        purging = longArrayOf()
+                        android.widget.Toast.makeText(context, "无法提交，请检查回收站状态或分批重试", android.widget.Toast.LENGTH_LONG).show()
+                    } finally { validating = false }
+                }
+            },
             confirmDelete = true,
         ),
         // 悬浮头部：返回‹ + 「回收站/总容量」 + 垃圾桶(进选择模式)。

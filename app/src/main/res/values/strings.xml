@@ -3,4 +3,14 @@
     <string name="app_name">每日相册</string> 
     
     <!-- 其他字符串保持不变 -->
+    <string name="widget_label">照片轮盘 · 每日整理</string>
+    <string name="widget_description">查看今日进度和随机照片，点击照片换一张，点击开始整理直达整理页。</string>
+    <string name="widget_today">今日整理</string>
+    <string name="widget_complete">今日目标已达成</string>
+    <string name="widget_sample">6 / 10</string>
+    <string name="widget_count">%1$d / %2$d</string>
+    <string name="widget_start">开始整理</string>
+    <string name="widget_shuffle">换一张回忆</string>
+    <string name="widget_memory">随机回忆</string>
+    <string name="widget_empty">暂无回忆</string>
 </resources>

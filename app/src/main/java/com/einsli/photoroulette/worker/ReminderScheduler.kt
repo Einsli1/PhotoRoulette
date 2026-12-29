@@ -1,6 +1,7 @@
 package com.einsli.photoroulette.worker
 
 import android.app.AlarmManager
+import com.einsli.photoroulette.data.Journal
 import android.app.AlarmManager.AlarmClockInfo
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -15,7 +16,6 @@ import com.einsli.photoroulette.PhotoRouletteApp
 import com.einsli.photoroulette.R
 import kotlinx.coroutines.flow.first
 import java.time.Instant
-import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
 
@@ -78,9 +78,8 @@ object ReminderScheduler {
         var targetMs: Long
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val armedTarget = prefs.getLong(KEY_TARGET_MS, -1L)
-        val sameDayArmed = armedTarget > 0 && LocalDate.ofInstant(
-            Instant.ofEpochMilli(armedTarget), ZoneId.systemDefault()
-        ) == now.toLocalDate()
+        val sameDayArmed = armedTarget > 0 && Instant.ofEpochMilli(armedTarget)
+            .atZone(ZoneId.systemDefault()).toLocalDate() == now.toLocalDate()
         if (!replace && sameDayArmed) {
             // 今天已经有武装过的闹钟:未来的就保持同一目标(不重算,防止多进程/重复 onCreate 把
             // 补发或排期换掉;若刚授权精确闹钟,同一目标的重复注册顺便升级成准点);
@@ -128,20 +127,27 @@ object ReminderScheduler {
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL_ID, "每日照片提醒", NotificationManager.IMPORTANCE_DEFAULT)
         )
+        if (!manager.areNotificationsEnabled()) return
+        val journal = Journal(context)
+        val due = journal.ready(java.time.LocalDate.now())
+        val target = if (due.isEmpty()) openAppIntent(context) else
+            Intent(context, MainActivity::class.java).putExtra("capsule", true)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("照片轮盘")
-            .setContentText("今天还有照片等你整理 📷")
+            .setContentText(if (due.isEmpty()) "今天还有照片等你整理 📷" else "有 ${due.size} 个回忆胶囊到期了，点此查看")
             .setColor(0xFF7A59F7.toInt())
             .setContentIntent(
                 PendingIntent.getActivity(
-                    context, REQUEST_NOTIFICATION, openAppIntent(context),
+                    context, if (due.isEmpty()) REQUEST_NOTIFICATION else REQUEST_NOTIFICATION + 1, target,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
             )
             .setAutoCancel(true)
             .build()
         manager.notify(NOTIFICATION_ID, notification)
+        if (due.isNotEmpty()) journal.notified(due)
     }
 
     /** 点通知/点锁屏闹钟指示时打开 App 并直达整理页。 */

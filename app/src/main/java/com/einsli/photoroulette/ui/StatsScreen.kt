@@ -312,7 +312,7 @@ fun StatsScreen(
                 badge = dc.badgeSpace,
                 icon = { Icon(Icons.Default.Delete, null, tint = dc.badgeSpaceIcon, modifier = Modifier.size(22.dp)) },
                 value = formatCapacity(stats.freedBytes),
-                label = "释放空间"
+                label = "已清除估算"
             )
             BigStat(
                 Modifier.weight(1f),
@@ -416,7 +416,7 @@ private fun WeekCardContent(
             WeekMini(if (isCurrentWeek) "本周整理" else "整理", "${week.organized} 张", Modifier.weight(1f), dc)
             WeekMini("删除", "${week.deleted} 张", Modifier.weight(1f), dc)
             WeekMini("保留", "${week.kept} 张", Modifier.weight(1f), dc)
-            WeekMini("释放", formatCapacity(week.freedBytes), Modifier.weight(1f), dc)
+            WeekMini("已清除", formatCapacity(week.freedBytes), Modifier.weight(1f), dc)
         }
     }
 }

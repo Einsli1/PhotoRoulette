@@ -4,6 +4,9 @@ package com.einsli.photoroulette.ui
 // 相册弹窗按设计图（选择要扫描的相册：标题 + 相册勾选列表 + 底部「全选/取消/确定」一行）自绘 Dialog，
 // 而非 AlertDialog——M3 的 AlertDialog 按钮槽只能放尾部胶囊，塞不下左对齐的「全选」。
 import android.Manifest
+import com.einsli.photoroulette.data.Journal
+import com.einsli.photoroulette.worker.RouletteWidget
+import kotlinx.coroutines.launch
 import android.app.AlarmManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -244,6 +247,33 @@ import com.einsli.photoroulette.data.AppSettings
             SettingSwitchRow("包含截图", screenshots, { screenshots = it; vm.setIncludeScreenshots(it) }, dc)
         }
         Spacer(Modifier.height(12.dp))
+
+        val activity = androidx.activity.compose.LocalActivity.current
+        if (activity != null) {
+            val journal = remember(activity) { Journal(activity) }
+            val privacyScope = rememberCoroutineScope()
+            var lock by remember { mutableStateOf(journal.locked) }
+            var privacy by remember { mutableStateOf(journal.privateMode) }
+            SettingCard {
+                Text("隐私与安全", color = dc.slate, fontWeight = FontWeight.Bold)
+                SettingSwitchRow("指纹或锁屏密码解锁", lock, { value ->
+                    activity.authenticate {
+                        journal.locked = value
+                        lock = value
+                        activity.setRecentsScreenshotEnabled(!lock && !privacy)
+                        privacyScope.launch { RouletteWidget.refresh(activity.applicationContext) }
+                    }
+                }, dc)
+                SettingSwitchRow("隐藏最近任务预览", privacy, { value ->
+                    journal.privateMode = value
+                    privacy = value
+                    activity.setRecentsScreenshotEnabled(!lock && !privacy)
+                    privacyScope.launch { RouletteWidget.refresh(activity.applicationContext) }
+                }, dc)
+                Text("开启任一选项后，小组件也会隐藏照片。系统收藏和已封存照片始终受保护。", color = dc.slate, fontSize = 12.sp)
+            }
+            Spacer(Modifier.height(12.dp))
+        }
 
         // ── 其他 ──
         SettingCard {

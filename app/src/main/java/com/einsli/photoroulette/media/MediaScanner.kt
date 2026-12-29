@@ -17,6 +17,16 @@ private const val TAG = "MediaScanner"
 data class MediaStoreSnapshot(val existing: Set<Long>, val trashed: Set<Long>)
 
 class MediaScanner(private val resolver: ContentResolver) {
+    // The currently visible subset only. Never delete history for an inaccessible URI.
+    fun reviewableIds(): Set<Long> {
+        val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)
+        val columns = arrayOf(MediaStore.MediaColumns._ID)
+        val selection = "media_type IN (1,3) AND is_favorite = 0 AND is_trashed = 0"
+        return resolver.query(collection, columns, selection, null, null)?.use { cursor ->
+            buildSet { while (cursor.moveToNext()) add(cursor.getLong(0)) }
+        } ?: emptySet()
+    }
+
     fun scan(includeVideos: Boolean, includeScreenshots: Boolean, includedAlbums: List<String> = emptyList()): List<PhotoEntity> {
         val volume = MediaStore.VOLUME_EXTERNAL
         val collection = if (includeVideos) MediaStore.Files.getContentUri(volume) else MediaStore.Images.Media.getContentUri(volume)
@@ -36,7 +46,7 @@ class MediaScanner(private val resolver: ContentResolver) {
                     // 精确匹配(用户选定语义):选了哪个目录就算哪个,父目录不自动包含子相册。
                     if (includedAlbums.isNotEmpty() && includedAlbums.none { relativePath.equals(it, true) }) continue
                     val mediaId = cursor.getLong(id)
-                    val uri = if (cursor.getString(mime).startsWith("video/")) MediaStore.Video.Media.getContentUri(volume, mediaId) else MediaStore.Images.Media.getContentUri(volume, mediaId)
+                    val uri = if (cursor.getString(mime).orEmpty().startsWith("video/")) MediaStore.Video.Media.getContentUri(volume, mediaId) else MediaStore.Images.Media.getContentUri(volume, mediaId)
                     val bytes = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
                     val duration = if (durIdx >= 0) cursor.getLong(durIdx) else 0L
                     add(PhotoEntity(mediaId, uri.toString(), cursor.getString(name).orEmpty(), cursor.getLong(taken), cursor.getString(mime).orEmpty(), relativePath, bytes, duration))
